@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.spec
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+*.suo
+*.sln
+
+# Config (contains login credentials)
+.login_config.json
+
+# Backup files
+*.bak
+
+# Logs
+*.log
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Reasonix / CodeGraph tooling
+.codegraph/
+.reasonix/
+reasonix.toml
+desktop-topic-*.json
+*.db-shm
+*.db-wal
+daemon.log
+daemon.pid
+
+# Build artifacts (binary)
+*.exe

@@ -1,0 +1,49 @@
+name: Build EXE and Auto Release
+
+on: [push]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        pip install -r requirements.txt
+        pip install pyinstaller
+
+    - name: Build with PyInstaller
+      run: pyinstaller -F -i XYY.ico -w -n "WVP通道管理工具" main.py
+
+    - name: Upload EXE as artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: WVP通道管理工具
+        path: dist/*.exe
+
+    - name: Generate tag name
+      id: vars
+      shell: bash
+      run: |
+        SHORT_SHA=$(git rev-parse --short HEAD)
+        echo "TAG_NAME=auto-build-${SHORT_SHA}" >> $GITHUB_ENV
+
+    - name: Create Release and upload asset
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ env.TAG_NAME }}
+        name: "自动构建 ${{ env.TAG_NAME }}"
+        prerelease: true
+        files: dist/*.exe
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
