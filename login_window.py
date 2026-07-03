@@ -172,6 +172,15 @@ class LoginWindow:
 
                 if resp.status_code == 200:
                     data = resp.json()
+                    # ===== 调试：打印二开版本的登录响应，看token字段名 =====
+                    import json as _json
+                    dbg_msg = (f"[DEBUG] 登录响应状态码: {resp.status_code}\n"
+                               f"[DEBUG] 响应头: {dict(resp.headers)}\n"
+                               f"[DEBUG] 响应JSON: {_json.dumps(data, ensure_ascii=False, indent=2)}")
+                    print(dbg_msg)
+                    with open("login_debug.log", "w", encoding="utf-8") as _f:
+                        _f.write(dbg_msg)
+                    # ===== 调试结束 =====
                     token = data.get("accessToken") or resp.headers.get("access-token")
                     if token:
                         self.save_config()

@@ -288,6 +288,12 @@ class MainApplication:
 
                     if resp.status_code == 200:
                         data = resp.json()
+                        # 调试：打印设备查询响应
+                        with open("device_query_debug.log", "a", encoding="utf-8") as _f:
+                            import json as _json_debug
+                            _f.write(f"=== 第{page}页 ===\n状态码: {resp.status_code}\n")
+                            _f.write(f"请求头: {dict(headers)}\n")
+                            _f.write(f"响应JSON: {_json_debug.dumps(data, ensure_ascii=False, indent=2)}\n\n")
                         if data.get("code") != 0:
                             self.root.after(0, lambda m=data.get("msg", "未知错误"): self._devices_fail(m))
                             return
@@ -303,6 +309,14 @@ class MainApplication:
                             break
                         page += 1
                     else:
+                        with open("device_query_debug.log", "a", encoding="utf-8") as _f:
+                            import json as _json_debug2
+                            try:
+                                _f.write(f"=== 错误 ===\n状态码: {resp.status_code}\n")
+                                _f.write(f"请求头: {dict(headers)}\n")
+                                _f.write(f"响应JSON: {_json_debug2.dumps(resp.json(), ensure_ascii=False, indent=2)}\n\n")
+                            except:
+                                _f.write(f"状态码: {resp.status_code}, 响应文本: {resp.text}\n")
                         msg = resp.json().get("msg", f"HTTP {resp.status_code}")
                         self.root.after(0, lambda m=msg: self._devices_fail(m))
                         return
@@ -697,9 +711,9 @@ class MainApplication:
             wb = Workbook()
             ws = wb.active
             ws.title = "通道列表"
-            hdrs = ["设备名称", "设备ID", "通道名称", "通道类型", "区域编码",
-                    "经度", "纬度", "厂家", "数据库ID",
-                    "设备型号", "设备归属", "地址", "密码", "国标编码"]
+            hdrs = ["设备名称", "设备ID", "国标编码", "通道名称", "治理后名称",
+                    "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
+                    "设备型号", "设备归属", "地址", "密码"]
             for c, h in enumerate(hdrs, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
@@ -707,17 +721,18 @@ class MainApplication:
                 cell.alignment = Alignment(horizontal="center")
             for i, ch in enumerate(channels, 1):
                 row = [device_name, device_id,
+                       ch.get("gbDeviceId", ""),
                        ch.get("name", ""),
+                       ch.get("gbName", ""),
                        "子目录" if ch.get("channelType") else "设备通道",
                        ch.get("civilCode", ""),
                        ch.get("gbLongitude", 0), ch.get("gbLatitude", 0),
                        ch.get("gbManufacturer", ""), ch.get("id", ""),
                        ch.get("gbModel", ""), ch.get("gbOwner", ""),
-                       ch.get("gbAddress", ""), ch.get("gbPassword", ""),
-                       ch.get("gbDeviceId", "")]
+                       ch.get("gbAddress", ""), ch.get("gbPassword", "")]
                 for j, v in enumerate(row, 1):
                     ws.cell(row=i + 1, column=j, value=v)
-            for i, w in enumerate([18, 24, 25, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 10], 1):
+            for i, w in enumerate([18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10], 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(f)
             set_st(f"导出成功: {os.path.basename(f)}")
@@ -735,9 +750,9 @@ class MainApplication:
                 return
             excel_data = {}
             for row in ws.iter_rows(min_row=2, values_only=True):
-                if not row or len(row) < 9:
+                if not row or len(row) < 11:
                     continue
-                did = row[8]
+                did = row[10]
                 if not did:
                     continue
                 try:
@@ -745,15 +760,16 @@ class MainApplication:
                 except:
                     continue
                 excel_data[did] = {
-                    "name": str(row[2] or "").strip(),
-                    "civilCode": str(row[4] or "").strip(),
-                    "gbLongitude": str(row[5] or "").strip(),
-                    "gbLatitude": str(row[6] or "").strip(),
-                    "gbManufacturer": str(row[7] or "").strip(),
-                    "gbModel": str(row[9] if len(row) > 9 else "" or "").strip(),
-                    "gbOwner": str(row[10] if len(row) > 10 else "" or "").strip(),
-                    "gbAddress": str(row[11] if len(row) > 11 else "" or "").strip(),
-                    "gbPassword": str(row[12] if len(row) > 12 else "" or "").strip(),
+                    "name": str(row[3] or "").strip(),
+                    "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
+                    "civilCode": str(row[6] or "").strip(),
+                    "gbLongitude": str(row[7] or "").strip(),
+                    "gbLatitude": str(row[8] or "").strip(),
+                    "gbManufacturer": str(row[9] or "").strip(),
+                    "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
+                    "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
+                    "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
+                    "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip(),
                 }
             if not excel_data:
                 messagebox.showwarning("无数据", "Excel无有效数据", parent=win)
@@ -764,6 +780,7 @@ class MainApplication:
                 if cid in excel_data:
                     d = excel_data[cid]
                     n = d["name"]
+                    gn = d.get("gbName", "")
                     c = d["civilCode"]
                     lo = d["gbLongitude"]
                     la = d["gbLatitude"]
@@ -772,7 +789,7 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (c and c != ch.get("civilCode", "")) or
+                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
                         (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                         (la and str(la) != str(ch.get("gbLatitude", 0))) or
                         mf != ch.get("gbManufacturer", "") or
@@ -780,7 +797,7 @@ class MainApplication:
                         (ow and ow != ch.get("gbOwner", "")) or
                         (ad and ad != ch.get("gbAddress", "")) or
                         (pw and pw != ch.get("gbPassword", ""))):
-                        tasks.append((ch, n, c, lo, la, mf, md, ow, ad, pw))
+                        tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
             if not tasks:
                 messagebox.showinfo("提示", "没有需要修改的数据", parent=win)
                 return
@@ -815,10 +832,12 @@ class MainApplication:
         updated_channels = []
 
         def do_update(task):
-            ch, nn, nc, lo, la, mf, md, ow, ad, pw = task
+            ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw = task
             upd = {}
             # 对比时优先用 gb 前缀字段（合并后的值）
-            if nn and nn != ch.get("gbName", ch.get("name", "")):
+            if gnn and gnn != ch.get("gbName", ""):
+                upd["gbName"] = gnn
+            elif nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
             if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
@@ -1553,7 +1572,9 @@ class MainApplication:
                         all_rows.append((
                             device_name,
                             device_id,
+                            ch.get("gbDeviceId", ""),
                             ch.get("name", ""),
+                            ch.get("gbName", ""),
                             "子目录" if ch.get("channelType") else "设备通道",
                             ch.get("civilCode", ""),
                             ch.get("gbLongitude", 0),
@@ -1564,7 +1585,6 @@ class MainApplication:
                             ch.get("gbOwner", ""),
                             ch.get("gbAddress", ""),
                             ch.get("gbPassword", ""),
-                            ch.get("gbDeviceId", ""),
                         ))
                 except Exception:
                     pass
@@ -1572,9 +1592,9 @@ class MainApplication:
             wb = Workbook()
             ws = wb.active
             ws.title = "通道列表"
-            headers_row = ["设备名称", "设备ID", "通道名称", "通道类型", "区域编码",
-                           "经度", "纬度", "厂家", "数据库ID",
-                           "设备型号", "设备归属", "地址", "密码", "国标编码"]
+            headers_row = ["设备名称", "设备ID", "国标编码", "通道名称", "治理后名称",
+                           "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
+                           "设备型号", "设备归属", "地址", "密码"]
             for c, h in enumerate(headers_row, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
@@ -1583,7 +1603,7 @@ class MainApplication:
             for i, row_data in enumerate(all_rows, 1):
                 for j, v in enumerate(row_data, 1):
                     ws.cell(row=i + 1, column=j, value=v)
-            col_widths = [18, 24, 25, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 10]
+            col_widths = [18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10]
             for i, w in enumerate(col_widths, 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(file)
@@ -1618,25 +1638,26 @@ class MainApplication:
         # 读取每一行
         updates_by_id = {}  # db_id → {field: new_value}
         for row in ws.iter_rows(min_row=2, values_only=True):
-            if not row or len(row) < 9:
+            if not row or len(row) < 11:
                 continue
-            db_id = row[8]  # 数据库ID
+            db_id = row[10]  # 数据库ID
             if not db_id:
                 continue
             try:
                 db_id = int(db_id)
             except (ValueError, TypeError):
                 continue
-            new_name = str(row[2] or "").strip()
-            new_civil = str(row[4] or "").strip()
-            new_lon = str(row[5] or "").strip()
-            new_lat = str(row[6] or "").strip()
-            new_mfr = str(row[7] or "").strip()
-            new_model = str(row[9] if len(row) > 9 else "" or "").strip()
-            new_owner = str(row[10] if len(row) > 10 else "" or "").strip()
-            new_addr = str(row[11] if len(row) > 11 else "" or "").strip()
-            new_pwd = str(row[12] if len(row) > 12 else "" or "").strip()
-            updates_by_id[db_id] = (new_name, new_civil, new_lon, new_lat, new_mfr,
+            new_name = str(row[3] or "").strip()
+            new_gbName = str(row[4] if len(row) > 4 else "" or "").strip()
+            new_civil = str(row[6] or "").strip()
+            new_lon = str(row[7] or "").strip()
+            new_lat = str(row[8] or "").strip()
+            new_mfr = str(row[9] or "").strip()
+            new_model = str(row[11] if len(row) > 11 else "" or "").strip()
+            new_owner = str(row[12] if len(row) > 12 else "" or "").strip()
+            new_addr = str(row[13] if len(row) > 13 else "" or "").strip()
+            new_pwd = str(row[14] if len(row) > 14 else "" or "").strip()
+            updates_by_id[db_id] = (new_name, new_gbName, new_civil, new_lon, new_lat, new_mfr,
                                      new_model, new_owner, new_addr, new_pwd)
         if not updates_by_id:
             messagebox.showwarning("无数据", "Excel中未找到有效数据")
@@ -1660,7 +1681,7 @@ class MainApplication:
         fail = [0]
 
         def process_one(args):
-            db_id, (new_name, new_civil, new_lon, new_lat, new_mfr,
+            db_id, (new_name, new_gbName, new_civil, new_lon, new_lat, new_mfr,
                     new_model, new_owner, new_addr, new_pwd) = args
             try:
                 one = requests.get(f"{host}/api/common/channel/one",
@@ -1677,7 +1698,9 @@ class MainApplication:
             except Exception:
                 return False
             updates = {}
-            if new_name and new_name != ch.get("gbName", ch.get("name", "")):
+            if new_gbName and new_gbName != ch.get("gbName", ""):
+                updates["gbName"] = new_gbName
+            elif new_name and new_name != ch.get("name", ""):
                 updates["gbName"] = new_name
             if new_civil and new_civil != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 updates["gbCivilCode"] = new_civil
@@ -1881,9 +1904,9 @@ class MainApplication:
             # 4. 解析 Excel → 按数据库ID索引
             excel_data = {}
             for row in ws.iter_rows(min_row=2, values_only=True):
-                if not row or len(row) < 9:
+                if not row or len(row) < 11:
                     continue
-                db_id = row[8]
+                db_id = row[10]
                 if not db_id:
                     continue
                 try:
@@ -1891,15 +1914,16 @@ class MainApplication:
                 except (ValueError, TypeError):
                     continue
                 excel_data[db_id] = {
-                    "name": str(row[2] or "").strip(),
-                    "civilCode": str(row[4] or "").strip(),
-                    "gbLongitude": str(row[5] or "").strip(),
-                    "gbLatitude": str(row[6] or "").strip(),
-                    "gbManufacturer": str(row[7] or "").strip(),
-                    "gbModel": str(row[9] if len(row) > 9 else "" or "").strip(),
-                    "gbOwner": str(row[10] if len(row) > 10 else "" or "").strip(),
-                    "gbAddress": str(row[11] if len(row) > 11 else "" or "").strip(),
-                    "gbPassword": str(row[12] if len(row) > 12 else "" or "").strip(),
+                    "name": str(row[3] or "").strip(),
+                    "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
+                    "civilCode": str(row[6] or "").strip(),
+                    "gbLongitude": str(row[7] or "").strip(),
+                    "gbLatitude": str(row[8] or "").strip(),
+                    "gbManufacturer": str(row[9] or "").strip(),
+                    "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
+                    "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
+                    "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
+                    "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip(),
                 }
 
             if not excel_data:
@@ -1915,6 +1939,7 @@ class MainApplication:
                 if cid in excel_data:
                     d = excel_data[cid]
                     n = d["name"]
+                    gn = d.get("gbName", "")
                     c = d["civilCode"]
                     lo = d["gbLongitude"]
                     la = d["gbLatitude"]
@@ -1923,7 +1948,7 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (c and c != ch.get("civilCode", "")) or
+                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
                         (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                         (la and str(la) != str(ch.get("gbLatitude", 0))) or
                         mf != ch.get("gbManufacturer", "") or
@@ -1931,7 +1956,7 @@ class MainApplication:
                         (ow and ow != ch.get("gbOwner", "")) or
                         (ad and ad != ch.get("gbAddress", "")) or
                         (pw and pw != ch.get("gbPassword", ""))):
-                        tasks.append((ch, n, c, lo, la, mf, md, ow, ad, pw))
+                        tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
 
             if not tasks:
                 device_results.append((dev_name, 0, 0))
@@ -1942,9 +1967,11 @@ class MainApplication:
             dev_fail = [0]
 
             def do_one(task):
-                ch, nn, nc, lo, la, mf, md, ow, ad, pw = task
+                ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw = task
                 upd = {}
-                if nn and nn != ch.get("gbName", ch.get("name", "")):
+                if gnn and gnn != ch.get("gbName", ""):
+                    upd["gbName"] = gnn
+                elif nn and nn != ch.get("name", ""):
                     upd["gbName"] = nn
                 if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                     upd["gbCivilCode"] = nc
@@ -2050,7 +2077,9 @@ class MainApplication:
             columns = [
                 ("设备名称",   18, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息，不用于匹配"),
                 ("设备ID",     24, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
+                ("国标编码",   10, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
                 ("通道名称",   25, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
+                ("治理后名称", 20, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("通道类型",   10, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
                 ("区域编码",   15, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("经度",       12, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
@@ -2061,7 +2090,6 @@ class MainApplication:
                 ("设备归属",   14, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("地址",       20, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("密码",       12, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
-                ("国标编码",   22, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
             ]
 
             # 写入表头（第1行）
@@ -2094,11 +2122,11 @@ class MainApplication:
                 ("      用于匹配通道的唯一标识，不可为空，必须与导出时一致。", False),
                 ("", False),
                 ("  绿色表头（✎）= 可修改字段：", False),
-                ("      通道名称、区域编码、经度、纬度、厂家、设备型号、设备归属、地址、密码", False),
+                ("      通道名称、治理后名称、区域编码、经度、纬度、厂家、设备型号、设备归属、地址、密码、国标编码", False),
                 ("      只修改需要变更的单元格，留空的单元格不会被覆盖。", False),
                 ("", False),
                 ("  蓝色表头（ⓘ）= 参考信息字段：", False),
-                ("      设备名称、设备ID、通道类型、国标编码", False),
+                ("      设备名称、设备ID、通道类型", False),
                 ("      仅供参考，修改这些列不会影响导入结果。", False),
                 ("", False),
                 ("▌ 使用步骤", True),
@@ -2160,23 +2188,23 @@ class MainApplication:
             wb = Workbook()
             ws = wb.active
             ws.title = "通道列表"
-            headers = ["序号", "设备ID", "名称", "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
-                       "设备型号", "设备归属", "地址", "密码", "国标编码"]
+            headers = ["序号", "设备ID", "国标编码", "名称", "治理后名称",
+                       "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
+                       "设备型号", "设备归属", "地址", "密码"]
             for c, h in enumerate(headers, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
                 cell.font = Font(color="FFFFFF", bold=True)
                 cell.alignment = Alignment(horizontal="center")
             for i, ch in enumerate(self.all_channels, 1):
-                row = [i, ch.get("deviceId", ""), ch.get("name", ""),
+                row = [i, ch.get("deviceId", ""), ch.get("gbDeviceId", ""), ch.get("name", ""), ch.get("gbName", ""),
                        "子目录" if ch.get("channelType") else "设备通道",
                        ch.get("civilCode", ""), ch.get("gbLongitude", 0), ch.get("gbLatitude", 0), ch.get("gbManufacturer", ""), ch.get("id", ""),
                        ch.get("gbModel", ""), ch.get("gbOwner", ""),
-                       ch.get("gbAddress", ""), ch.get("gbPassword", ""),
-                       ch.get("gbDeviceId", "")]
+                       ch.get("gbAddress", ""), ch.get("gbPassword", "")]
                 for j, v in enumerate(row, 1):
                     ws.cell(row=i+1, column=j, value=v)
-            for i, w in enumerate([6, 22, 25, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 10], 1):
+            for i, w in enumerate([6, 22, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10], 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(file)
             self.set_statusbar(f"导出成功: {os.path.basename(file)}")
@@ -2206,20 +2234,20 @@ class MainApplication:
             return
         excel = {}
         for row in ws.iter_rows(min_row=2, values_only=True):
-            if len(row) < 9:
+            if len(row) < 11:
                 continue
-            did = row[8]
+            did = row[10]
             if not did:
                 continue
             try:
                 did = int(did)
             except:
                 continue
-            excel[did] = {"name": str(row[2] or "").strip(), "civilCode": str(row[4] or "").strip(), "gbLongitude": str(row[5] or "").strip(), "gbLatitude": str(row[6] or "").strip(), "gbManufacturer": str(row[7] or "").strip(),
-                       "gbModel": str(row[9] if len(row) > 9 else "" or "").strip(),
-                       "gbOwner": str(row[10] if len(row) > 10 else "" or "").strip(),
-                       "gbAddress": str(row[11] if len(row) > 11 else "" or "").strip(),
-                       "gbPassword": str(row[12] if len(row) > 12 else "" or "").strip()}
+            excel[did] = {"name": str(row[3] or "").strip(), "gbName": str(row[4] if len(row) > 4 else "" or "").strip(), "civilCode": str(row[6] or "").strip(), "gbLongitude": str(row[7] or "").strip(), "gbLatitude": str(row[8] or "").strip(), "gbManufacturer": str(row[9] or "").strip(),
+                       "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
+                       "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
+                       "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
+                       "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip()}
         if not excel:
             messagebox.showwarning("无数据", "Excel无有效数据")
             return
@@ -2227,6 +2255,7 @@ class MainApplication:
         for ch in self.all_channels:
             if ch["id"] in excel:
                 n = excel[ch["id"]]["name"]
+                gn = excel[ch["id"]].get("gbName", "")
                 c = excel[ch["id"]]["civilCode"]
                 lo = excel[ch["id"]]["gbLongitude"]
                 la = excel[ch["id"]]["gbLatitude"]
@@ -2235,7 +2264,7 @@ class MainApplication:
                 ow = excel[ch["id"]].get("gbOwner", "")
                 ad = excel[ch["id"]].get("gbAddress", "")
                 pw = excel[ch["id"]].get("gbPassword", "")
-                if ((n and n != ch.get("name", "")) or (c and c != ch.get("civilCode", "")) or
+                if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
                     (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                     (la and str(la) != str(ch.get("gbLatitude", 0))) or
                     mf != ch.get("gbManufacturer", "") or
@@ -2243,7 +2272,7 @@ class MainApplication:
                     (ow and ow != ch.get("gbOwner", "")) or
                     (ad and ad != ch.get("gbAddress", "")) or
                     (pw and pw != ch.get("gbPassword", ""))):
-                    tasks.append((ch, n, c, lo, la, mf, md, ow, ad, pw))
+                    tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
         if not tasks:
             messagebox.showinfo("提示", "没有需要修改的数据")
             return
@@ -2258,11 +2287,13 @@ class MainApplication:
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token, "Content-Type": "application/json"}
         total = len(tasks)
-        for i, (ch, nn, nc, lo, la, mf, md, ow, ad, pw) in enumerate(tasks, 1):
+        for i, (ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw) in enumerate(tasks, 1):
             if self.progress and self.progress.is_cancelled():
                 break
             upd = {}
-            if nn and nn != ch.get("gbName", ch.get("name", "")):
+            if gnn and gnn != ch.get("gbName", ""):
+                upd["gbName"] = gnn
+            elif nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
             if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
