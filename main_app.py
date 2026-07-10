@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.0 - 新增设备列表选择，登录后自动查询全部国标设备
+v7.2 - 新增 gbDeviceId 编辑支持
 """
 
 import tkinter as tk
@@ -33,7 +33,7 @@ class MainApplication:
         self.login_user = user_info
         self.server_host = tk.StringVar(value=host)
 
-        self.root.title("WVP通道管理工具 v7.0 by Xiaoabiao")
+        self.root.title("WVP通道管理工具 v7.2 by Xiaoabiao")
         self.root.geometry("1200x800")
         self.root.minsize(1000, 650)
         self.root.resizable(True, True)
