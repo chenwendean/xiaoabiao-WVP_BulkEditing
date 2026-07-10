@@ -12,6 +12,7 @@ import requests
 import threading
 from datetime import datetime
 import os
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 尝试导入 openpyxl（非必需，但导出/导入需要）
@@ -63,6 +64,19 @@ class MainApplication:
         self.progress = None          # 进度弹窗实例
         self.max_workers = 8          # 并发线程数（可自定义）
 
+        # 总表相关
+        self.summary_cache = []       # 缓存数据列表
+        self.summary_cache_file = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "summary_cache.json")
+        self.summary_win = None       # 总表窗口
+        self.summary_tree_cache = None  # 缓存表 Treeview
+        self.summary_tree_live = None   # 实时表 Treeview
+        self.summary_notebook = None    # 选项卡
+        self.summary_status_var = None
+        self.summary_last_gen_time = None
+        # 自动加载缓存
+        self._load_summary_cache()
+
         self.setup_styles()
         self.build_ui()
         # 登录后自动查询设备列表
@@ -106,6 +120,7 @@ class MainApplication:
         ttk.Button(dev_toolbar, text=" 导入通道Excel", command=self.import_device_excel, width=14).pack(side=tk.LEFT, padx=3)
         ttk.Button(dev_toolbar, text=" 一键导入文件夹", command=self.batch_import_by_folder, width=16).pack(side=tk.LEFT, padx=3)
         ttk.Button(dev_toolbar, text=" 导入模板", command=self.download_import_template, width=10).pack(side=tk.LEFT, padx=3)
+        ttk.Button(dev_toolbar, text=" 📋 生成总表", command=self.generate_summary_table, width=12).pack(side=tk.LEFT, padx=3)
         self.dev_count_var = tk.StringVar(value="设备数: -")
         ttk.Label(dev_toolbar, textvariable=self.dev_count_var, foreground="gray").pack(side=tk.RIGHT, padx=5)
 
@@ -176,6 +191,727 @@ class MainApplication:
             self.max_workers = val
             self.thread_btn.configure(text=f"并发: {self.max_workers}")
             self.set_statusbar(f"并发线程数已设为 {self.max_workers}")
+
+    # ========== 缓存文件读写 ==========
+
+    def _load_summary_cache(self):
+        """加载缓存文件"""
+        try:
+            if os.path.exists(self.summary_cache_file):
+                with open(self.summary_cache_file, "r", encoding="utf-8") as f:
+                    self.summary_cache = json.load(f)
+        except Exception:
+            self.summary_cache = []
+
+    def _save_summary_cache(self):
+        """保存缓存文件"""
+        try:
+            with open(self.summary_cache_file, "w", encoding="utf-8") as f:
+                json.dump(self.summary_cache, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # ========== 总表功能 ==========
+
+    def generate_summary_table(self):
+        """打开总表窗口（双Tab：缓存表 + 实时修改表）"""
+        selected_devices = []
+        if self.dev_check_vars:
+            for item, var in self.dev_check_vars.items():
+                if var.get():
+                    values = self.dev_tree.item(item, "values")
+                    if values:
+                        selected_devices.append((values[1], values[2]))
+
+        if self.summary_win is not None:
+            try:
+                self.summary_win.lift()
+                return
+            except tk.TclError:
+                self.summary_win = None
+
+        # 创建窗口
+        self.summary_win = tk.Toplevel(self.root)
+        self.summary_win.title("通道总表")
+        self.summary_win.geometry("1200x700")
+        self.summary_win.minsize(900, 500)
+
+        def on_close():
+            self.summary_win.destroy()
+            self.summary_win = None
+            self.summary_tree_cache = None
+            self.summary_tree_live = None
+            self.summary_notebook = None
+        self.summary_win.protocol("WM_DELETE_WINDOW", on_close)
+
+        # Notebook 双Tab
+        self.summary_notebook = ttk.Notebook(self.summary_win)
+        self.summary_notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        # === Tab 1: 缓存总表 ===
+        cache_frame = ttk.Frame(self.summary_notebook)
+        self.summary_notebook.add(cache_frame, text="📋 缓存总表")
+        self._build_summary_tab(cache_frame, is_cache=True)
+
+        # === Tab 2: 实时修改表 ===
+        live_frame = ttk.Frame(self.summary_notebook)
+        self.summary_notebook.add(live_frame, text="🔄 实时修改表")
+        self._build_summary_tab(live_frame, is_cache=False)
+
+        # 如果勾选了设备，启动实时查询
+        if selected_devices:
+            self._start_live_query(selected_devices)
+
+    def _build_summary_tab(self, parent, is_cache):
+        """构建单个总表 Tab（含搜索栏）"""
+        columns = ("设备名称", "设备ID", "国标编码", "通道名称", "治理后名称",
+                   "通道类型", "区域编码", "经度", "纬度", "厂家",
+                   "设备型号", "设备归属", "地址", "密码",
+                   "数据库ID", "更新时间")
+        col_widths = [100, 140, 100, 160, 150, 60, 80, 60, 60, 100, 80, 80, 120, 60, 60, 140]
+
+        # 搜索栏
+        search_frame = ttk.Frame(parent)
+        search_frame.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        ttk.Label(search_frame, text="🔍 搜索:",
+                  font=("Microsoft YaHei", 9)).pack(side=tk.LEFT, padx=(0, 3))
+        sv = tk.StringVar()
+        se = ttk.Entry(search_frame, textvariable=sv, width=28)
+        se.pack(side=tk.LEFT, padx=(0, 3))
+
+        match_items = []
+        match_idx = [-1]
+        match_var = tk.StringVar(value="")
+
+        def do_search():
+            kw = sv.get().strip().lower()
+            nonlocal match_items, match_idx
+            match_items = []
+            match_idx[0] = -1
+            # 清除旧高亮
+            for it in tree.get_children():
+                tree.item(it, tags=())
+            items = tree.get_children()
+            total = len(items)
+            if not kw:
+                for it in items:
+                    if not tree.parent(it):
+                        tree.reattach(it, "", "end")
+                match_var.set(f"共 {total} 条")
+                return
+            search_cols = (0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13)
+            matched = 0
+            for it in items:
+                vals = tree.item(it, "values")
+                found = any(ci < len(vals) and kw in str(vals[ci]).lower() for ci in search_cols)
+                if found:
+                    if not tree.parent(it):
+                        tree.reattach(it, "", "end")
+                    match_items.append(it)
+                    matched += 1
+                else:
+                    if tree.parent(it):
+                        tree.detach(it)
+            if matched > 0:
+                match_idx[0] = 0
+                self._highlight_summary_item(tree, match_items[0])
+                match_var.set(f"匹配: {matched}/{total} 条  (第 1/{matched} 条)")
+            else:
+                match_var.set(f"无匹配结果  共 {total} 条")
+
+        def schedule_search(*_):
+            if hasattr(schedule_search, "timer"):
+                try:
+                    parent.after_cancel(schedule_search.timer)
+                except:
+                    pass
+            schedule_search.timer = parent.after(300, do_search)
+
+        sv.trace_add("write", schedule_search)
+        se.bind("<Return>", lambda e: do_search())
+
+        def go_next():
+            n = len(match_items)
+            if n == 0:
+                return
+            match_idx[0] = (match_idx[0] + 1) % n
+            self._highlight_summary_item(tree, match_items[match_idx[0]])
+            match_var.set(
+                f"匹配: {n}/{len(tree.get_children())} 条  "
+                f"(第 {match_idx[0]+1}/{n} 条)")
+
+        def go_prev():
+            n = len(match_items)
+            if n == 0:
+                return
+            match_idx[0] = (match_idx[0] - 1) % n
+            self._highlight_summary_item(tree, match_items[match_idx[0]])
+            match_var.set(
+                f"匹配: {n}/{len(tree.get_children())} 条  "
+                f"(第 {match_idx[0]+1}/{n} 条)")
+
+        ttk.Button(search_frame, text="↑ 上一个",
+                   command=go_prev, width=9).pack(side=tk.LEFT, padx=1)
+        ttk.Button(search_frame, text="↓ 下一个",
+                   command=go_next, width=9).pack(side=tk.LEFT, padx=1)
+        ttk.Button(search_frame, text="清除",
+                   command=lambda: sv.set("")).pack(side=tk.LEFT, padx=(5, 3))
+        ttk.Label(search_frame, textvariable=match_var,
+                  foreground="gray").pack(side=tk.LEFT)
+
+        # Treeview
+        tree = ttk.Treeview(parent, columns=columns, show="headings", height=20)
+        for col, w in zip(columns, col_widths):
+            tree.heading(col, text=col)
+            tree.column(col, width=w, anchor=tk.CENTER, minwidth=w)
+
+        vsb = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=tree.yview)
+        hsb = ttk.Scrollbar(parent, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tree.grid(row=1, column=0, sticky="nsew")
+        vsb.grid(row=1, column=1, sticky="ns")
+        hsb.grid(row=2, column=0, sticky="ew")
+        parent.grid_rowconfigure(1, weight=1)
+        parent.grid_columnconfigure(0, weight=1)
+
+        if is_cache:
+            self.summary_tree_cache = tree
+            self._fill_tree_from_list(tree, self.summary_cache)
+            match_var.set(f"共 {len(self.summary_cache)} 条")
+        else:
+            self.summary_tree_live = tree
+            ttk.Button(parent, text="🔄 查询实时数据",
+                       command=lambda: self._start_live_query(self._get_checked_devices())
+                       ).grid(row=3, column=0, pady=5)
+
+    def _highlight_summary_item(self, tree, item):
+        """高亮匹配行：黄底 + 闪烁 + 滚动"""
+        for it in tree.get_children():
+            tree.item(it, tags=())
+        tree.item(item, tags=("sh",))
+        tree.tag_configure("sh", background="#FFF176", foreground="#000000")
+        tree.see(item)
+        tree.selection_set(item)
+        tree.focus(item)
+        for i in range(3):
+            def on(cnt=i*2, it=item):
+                tree.item(it, tags=("sf",))
+                tree.tag_configure("sf", background="#FFD600", foreground="#000000")
+            def off(cnt=i*2+1, it=item):
+                tree.item(it, tags=("sh",))
+                tree.tag_configure("sh", background="#FFF176", foreground="#000000")
+            try:
+                parent = tree.winfo_toplevel()
+                parent.after(i*300, on)
+                parent.after(i*300+150, off)
+            except:
+                pass
+
+    def _get_checked_devices(self):
+        """获取勾选的设备列表"""
+        result = []
+        if self.dev_check_vars:
+            for item, var in self.dev_check_vars.items():
+                if var.get():
+                    values = self.dev_tree.item(item, "values")
+                    if values:
+                        result.append((values[1], values[2]))
+        return result
+
+    def _fill_tree_from_list(self, tree, data_list):
+        """用数据列表填充 Treeview"""
+        for item in tree.get_children():
+            tree.delete(item)
+        for row in data_list:
+            tree.insert("", tk.END, values=(
+                row.get("device_name", ""),
+                row.get("device_id", ""),
+                row.get("gbDeviceId", ""),
+                row.get("name", ""),
+                row.get("gbName", ""),
+                "子目录" if row.get("channelType") else "设备通道",
+                row.get("civilCode", ""),
+                row.get("gbLongitude", 0),
+                row.get("gbLatitude", 0),
+                row.get("gbManufacturer", ""),
+                row.get("gbModel", ""),
+                row.get("gbOwner", ""),
+                row.get("gbAddress", ""),
+                row.get("gbPassword", ""),
+                row.get("id", ""),
+                row.get("update_time", ""),
+            ))
+
+    def _start_live_query(self, selected_devices):
+        """启动实时查询"""
+        if not selected_devices:
+            messagebox.showwarning("提示", "请先勾选需要汇总的设备")
+            return
+        self.set_statusbar(f"正在查询 {len(selected_devices)} 个设备的实时数据...")
+        threading.Thread(target=self._do_live_query,
+                         args=(selected_devices,), daemon=True).start()
+
+    def _do_live_query(self, selected_devices):
+        """后台查询实时数据"""
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token}
+        all_channels = []
+        total_devices = len(selected_devices)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        self.root.after(0, lambda: self._show_progress(
+            f"查询实时数据: {total_devices} 个设备...", total_devices))
+        def on_progress(c, t, text):
+            self.root.after(0, lambda: self.progress.update(c, t, text))
+
+        for idx, (device_id, device_name) in enumerate(selected_devices, 1):
+            on_progress(idx, total_devices, f"查询 {device_name}...")
+            channels, _ = self._concurrent_channel_query(device_id)
+            if not channels:
+                continue
+            def merge_one(dc):
+                dc_id = dc.get("id") or dc.get("gbId")
+                if not dc_id:
+                    return dc
+                try:
+                    one = requests.get(f"{host}/api/common/channel/one",
+                                       headers=headers,
+                                       params={"id": dc_id}, timeout=15)
+                    if one.status_code == 200:
+                        od = one.json()
+                        if od.get("code") == 0:
+                            gc = od.get("data")
+                            if gc and isinstance(gc, dict):
+                                for fld in ("gbManufacturer", "gbLongitude", "gbLatitude",
+                                            "gbName", "gbCivilCode",
+                                            "gbModel", "gbOwner", "gbAddress", "gbPassword", "gbDeviceId"):
+                                    if fld in gc and gc[fld] is not None:
+                                        dc[fld] = gc[fld]
+                except Exception:
+                    pass
+                return dc
+            try:
+                with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                    list(ex.map(merge_one, channels))
+            except Exception:
+                pass
+            for ch in channels:
+                ch["_device_id"] = device_id
+                ch["_device_name"] = device_name
+                all_channels.append(ch)
+
+        self.root.after(0, lambda: self._close_progress())
+
+        # 构建数据列表
+        new_cache = []
+        for ch in all_channels:
+            ch_id = ch.get("id")
+            old_row = next((r for r in self.summary_cache
+                          if str(r.get("id", "")) == str(ch_id)), None)
+            if old_row is None:
+                update_time = now_str
+            elif any(str(old_row.get(k, "")) != str(ch.get(k, ""))
+                     for k in ("name", "gbName", "civilCode", "gbManufacturer",
+                               "gbModel", "gbLongitude", "gbLatitude", "gbAddress", "gbPassword")):
+                update_time = now_str
+            else:
+                update_time = old_row.get("update_time", now_str)
+
+            new_cache.append({
+                "device_name": ch.get("_device_name", ""),
+                "device_id": ch.get("_device_id", ""),
+                "gbDeviceId": ch.get("gbDeviceId", ""),
+                "name": ch.get("name", ""),
+                "gbName": ch.get("gbName", ""),
+                "channelType": ch.get("channelType", 0),
+                "civilCode": ch.get("civilCode", ""),
+                "gbLongitude": ch.get("gbLongitude", 0),
+                "gbLatitude": ch.get("gbLatitude", 0),
+                "gbManufacturer": ch.get("gbManufacturer", ""),
+                "gbModel": ch.get("gbModel", ""),
+                "gbOwner": ch.get("gbOwner", ""),
+                "gbAddress": ch.get("gbAddress", ""),
+                "gbPassword": ch.get("gbPassword", ""),
+                "id": ch.get("id", ""),
+                "update_time": update_time,
+            })
+
+        # 同步到缓存
+        self.summary_cache = new_cache
+        self._save_summary_cache()
+
+        # 更新 UI
+        self.root.after(0, lambda: self._fill_tree_from_list(self.summary_tree_live, new_cache))
+        self.root.after(0, lambda: self._fill_tree_from_list(self.summary_tree_cache, new_cache))
+        self.root.after(0, lambda: self.summary_win.title(
+            f"通道总表 - 实时: {len(new_cache)} 个通道 ({now_str})"))
+        self.root.after(0, lambda: self.set_statusbar(
+            f"实时查询完成: {len(new_cache)} 个通道, 已同步到缓存"))
+
+    # 保留旧方法引用避免报错
+    _do_summary_query = _do_live_query
+
+    def _show_summary_window(self, gen_time):
+        """显示或刷新总表窗口"""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        total = len(self.summary_data)
+
+        if self.summary_win is not None:
+            try:
+                self.summary_win.title(f"通道总表 - 共 {total} 个通道（最后汇总: {gen_time}）")
+                for item in self.summary_tree.get_children():
+                    self.summary_tree.delete(item)
+                self._populate_summary_tree()
+                if self.summary_status_var:
+                    self.summary_status_var.set(
+                        f"共 {total} 个通道  |  最后汇总: {gen_time}  |  双击编辑")
+                # 刷新后重新应用搜索
+                if hasattr(self, "summary_search_var") and self.summary_search_var.get().strip():
+                    kw = self.summary_search_var.get().strip().lower()
+                    items = self.summary_tree.get_children()
+                    total_items = len(items)
+                    match = 0
+                    search_cols = (0, 3, 4, 6, 9, 11, 12, 13)
+                    for item in items:
+                        vals = self.summary_tree.item(item, "values")
+                        found = any(ci < len(vals) and kw in str(vals[ci]).lower() for ci in search_cols)
+                        if found:
+                            match += 1
+                        else:
+                            self.summary_tree.detach(item)
+                    if hasattr(self, "summary_match_var"):
+                        self.summary_match_var.set(f"匹配: {match}/{total_items} 条")
+                return
+            except tk.TclError:
+                self.summary_win = None
+                self.summary_tree = None
+
+        # 创建新窗口
+        self.summary_win = tk.Toplevel(self.root)
+        self.summary_win.title(f"通道总表 - 共 {total} 个通道（最后汇总: {gen_time}）")
+        self.summary_win.geometry("1200x700")
+        self.summary_win.minsize(900, 500)
+
+        def on_close():
+            self.summary_win.destroy()
+            self.summary_win = None
+            self.summary_tree = None
+            self.summary_status_var = None
+        self.summary_win.protocol("WM_DELETE_WINDOW", on_close)
+
+        toolbar = ttk.Frame(self.summary_win)
+        toolbar.pack(fill=tk.X, padx=10, pady=(8, 0))
+        ttk.Label(toolbar, text="通道总表",
+                  font=("Microsoft YaHei", 11, "bold")).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text=" 刷新总表",
+                   command=self.generate_summary_table).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Label(toolbar, text=f"共 {total} 个通道",
+                  foreground="gray").pack(side=tk.RIGHT)
+
+        # 搜索栏
+        search_frame = ttk.Frame(self.summary_win)
+        search_frame.pack(fill=tk.X, padx=10, pady=(4, 0))
+        ttk.Label(search_frame, text="🔍 搜索:",
+                  font=("Microsoft YaHei", 9)).pack(side=tk.LEFT, padx=(0, 5))
+        self.summary_search_var = tk.StringVar()
+        search_timer = [None]
+        self.summary_match_var = tk.StringVar(value=f"匹配: {total}/{total} 条")
+        self.summary_match_items = []  # 当前匹配的 item 列表
+        self.summary_match_idx = -1    # 当前定位到第几个匹配
+        search_entry = ttk.Entry(search_frame, textvariable=self.summary_search_var, width=30)
+        search_entry.pack(side=tk.LEFT, padx=(0, 5))
+        search_entry.focus_set()
+
+        # 可搜索列: 设备名称(0), 设备ID(1), 通道名称(3), 治理后名称(4),
+        # 通道类型(5), 区域编码(6), 厂家(9), 设备型号(11), 设备归属(12), 地址(13), 国标编码(2)
+        search_cols = (0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 13)
+
+        def _clear_highlight():
+            for item in self.summary_tree.get_children():
+                self.summary_tree.item(item, tags=())
+
+        def _highlight_item(item):
+            _clear_highlight()
+            self.summary_tree.item(item, tags=("search_hit",))
+            self.summary_tree.tag_configure("search_hit",
+                background="#FFF176", foreground="#000000")
+            self.summary_tree.see(item)
+            self.summary_tree.selection_set(item)
+            self.summary_tree.focus(item)
+            # 闪烁 3 次
+            for i in range(3):
+                def flash_on(cnt=i*2, it=item):
+                    self.summary_tree.item(it, tags=("search_flash",))
+                    self.summary_tree.tag_configure("search_flash",
+                        background="#FFD600", foreground="#000000")
+                def flash_off(cnt=i*2+1, it=item):
+                    self.summary_tree.item(it, tags=("search_hit",))
+                    self.summary_tree.tag_configure("search_hit",
+                        background="#FFF176", foreground="#000000")
+                self.summary_win.after(i * 300, flash_on)
+                self.summary_win.after(i * 300 + 150, flash_off)
+
+        def do_search():
+            kw = self.summary_search_var.get().strip().lower()
+            self.summary_match_items = []
+            self.summary_match_idx = -1
+            _clear_highlight()
+            if not kw:
+                for item in self.summary_tree.get_children():
+                    self.summary_tree.reattach(item, "", "end")
+                total = len(self.summary_tree.get_children())
+                self.summary_match_var.set(f"匹配: {total}/{total} 条")
+                return
+            items = self.summary_tree.get_children()
+            total_items = len(items)
+            match = 0
+            for item in items:
+                vals = self.summary_tree.item(item, "values")
+                found = False
+                for ci in search_cols:
+                    if ci < len(vals) and kw in str(vals[ci]).lower():
+                        found = True
+                        break
+                if found:
+                    if not self.summary_tree.parent(item):
+                        self.summary_tree.reattach(item, "", "end")
+                    self.summary_match_items.append(item)
+                    match += 1
+                else:
+                    if self.summary_tree.parent(item):
+                        self.summary_tree.detach(item)
+            if match > 0:
+                self.summary_match_idx = 0
+                _highlight_item(self.summary_match_items[0])
+                self.summary_match_var.set(
+                    f"匹配: {match}/{total_items} 条  (第 1/{match} 条)")
+            else:
+                self.summary_match_var.set(f"无匹配结果  共 {total_items} 条")
+
+        def go_next():
+            n = len(self.summary_match_items)
+            if n == 0:
+                return
+            self.summary_match_idx = (self.summary_match_idx + 1) % n
+            _highlight_item(self.summary_match_items[self.summary_match_idx])
+            self.summary_match_var.set(
+                f"匹配: {n}/{len(self.summary_tree.get_children())} 条  "
+                f"(第 {self.summary_match_idx+1}/{n} 条)")
+
+        def go_prev():
+            n = len(self.summary_match_items)
+            if n == 0:
+                return
+            self.summary_match_idx = (self.summary_match_idx - 1) % n
+            _highlight_item(self.summary_match_items[self.summary_match_idx])
+            self.summary_match_var.set(
+                f"匹配: {n}/{len(self.summary_tree.get_children())} 条  "
+                f"(第 {self.summary_match_idx+1}/{n} 条)")
+
+        def schedule_search(*args):
+            if search_timer[0]:
+                self.summary_win.after_cancel(search_timer[0])
+            search_timer[0] = self.summary_win.after(300, do_search)
+
+        self.summary_search_var.trace_add("write", schedule_search)
+        search_entry.bind("<Return>", lambda e: do_search())
+
+        ttk.Button(search_frame, text="↑ 上一个",
+                   command=go_prev, width=10).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(search_frame, text="↓ 下一个",
+                   command=go_next, width=10).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(search_frame, text="清除",
+                   command=lambda: self.summary_search_var.set("")).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(search_frame, textvariable=self.summary_match_var,
+                  foreground="gray").pack(side=tk.LEFT)
+
+        frame = ttk.Frame(self.summary_win)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        columns = ("设备名称", "设备ID", "国标编码", "通道名称", "治理后名称", "通道类型",
+                   "区域编码", "经度", "纬度", "厂家", "数据库ID",
+                   "设备型号", "设备归属", "地址", "密码", "更新时间")
+        self.summary_tree = ttk.Treeview(frame, columns=columns, show="headings", height=20)
+        col_widths = [100, 140, 100, 160, 150, 60, 80, 60, 60, 100, 60, 80, 80, 120, 60, 140]
+        for col, w in zip(columns, col_widths):
+            self.summary_tree.heading(col, text=col)
+            self.summary_tree.column(col, width=w, anchor=tk.CENTER, minwidth=w)
+
+        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.summary_tree.yview)
+        hsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=self.summary_tree.xview)
+        self.summary_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.summary_tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        self._populate_summary_tree()
+
+        # 双击编辑
+        edit_entry_ref = [None]
+        edit_item_ref = [None]
+        edit_col_ref = [None]
+
+        def cancel_edit():
+            if edit_entry_ref[0]:
+                edit_entry_ref[0].destroy()
+                edit_entry_ref[0] = None
+                edit_item_ref[0] = None
+                edit_col_ref[0] = None
+
+        def save_edit():
+            if not edit_entry_ref[0]:
+                return
+            new_val = edit_entry_ref[0].get().strip()
+            it, col = edit_item_ref[0], edit_col_ref[0]
+            cancel_edit()
+            if not it or not new_val:
+                return
+            vals = self.summary_tree.item(it, "values")
+            if not vals:
+                return
+            db_id_in_tree = vals[9]
+            ch_id = None
+            ch_info = None
+            for cid, entry in self.summary_data.items():
+                if str(entry["ch"].get("id", "")) == db_id_in_tree:
+                    ch_id = cid
+                    ch_info = entry["ch"]
+                    break
+            if ch_info is None:
+                return
+
+            col_map = {
+                "#3": ("gbDeviceId", "国标编码"),
+                "#4": ("name", "通道名称"),
+                "#5": ("gbName", "治理后名称"),
+                "#7": ("civilCode", "区域编码"),
+                "#8": ("gbLongitude", "经度"),
+                "#9": ("gbLatitude", "纬度"),
+                "#10": ("gbManufacturer", "厂家"),
+                "#12": ("gbModel", "设备型号"),
+                "#13": ("gbOwner", "设备归属"),
+                "#14": ("gbAddress", "地址"),
+                "#15": ("gbPassword", "密码"),
+            }
+            if col not in col_map:
+                return
+            field, fld_name = col_map[col]
+
+            if col in ("#8", "#9"):
+                try:
+                    float(new_val)
+                except ValueError:
+                    messagebox.showerror("错误", f"{fld_name} 必须是数字", parent=self.summary_win)
+                    return
+
+            if not messagebox.askyesno("确认",
+                    f"将 {fld_name} 改为 '{new_val}'？", parent=self.summary_win):
+                return
+
+            host = self.server_host.get().strip().rstrip('/')
+            req_headers = {"Accept": "*/*", "access-token": self.access_token,
+                           "Content-Type": "application/json"}
+            if field == "name":
+                upd = {"gbName": new_val}
+            elif field == "gbName":
+                upd = {"gbName": new_val}
+            elif field == "civilCode":
+                upd = {"gbCivilCode": new_val}
+            elif field == "gbLongitude":
+                upd = {"gbLongitude": float(new_val)}
+            elif field == "gbLatitude":
+                upd = {"gbLatitude": float(new_val)}
+            elif field in ("gbManufacturer", "gbModel", "gbOwner", "gbAddress", "gbPassword", "gbDeviceId"):
+                upd = {field: new_val}
+            else:
+                return
+
+            try:
+                body = self.build_channel_body(ch_info, upd)
+                resp = requests.post(f"{host}/api/common/channel/update",
+                                     headers=req_headers, json=body, timeout=15)
+                if resp.status_code == 200 and resp.json().get("code") == 0:
+                    self.summary_tree.set(it, col, new_val)
+                    for k, v in upd.items():
+                        ch_info[k] = v
+                    if "gbName" in upd:
+                        ch_info["name"] = upd["gbName"]
+                    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    self.summary_tree.set(it, "#16", now)
+                    if ch_id:
+                        self.summary_data[ch_id]["update_time"] = now
+                    self.set_statusbar(f"修改成功: {fld_name}")
+                else:
+                    msg = resp.json().get("msg", "修改失败")
+                    messagebox.showerror("失败", msg, parent=self.summary_win)
+            except Exception as e:
+                messagebox.showerror("异常", str(e), parent=self.summary_win)
+
+        def on_dblclick(event):
+            col = self.summary_tree.identify_column(event.x)
+            if col in ("#1", "#2", "#6", "#11", "#16"):
+                return
+            cancel_edit()
+            it = self.summary_tree.identify_row(event.y)
+            if not it:
+                return
+            val = self.summary_tree.set(it, col)
+            bbox = self.summary_tree.bbox(it, col)
+            if not bbox:
+                return
+            x, y, w, h = bbox
+            entry = tk.Entry(self.summary_tree, font=("Microsoft YaHei", 9))
+            entry.place(x=x, y=y, width=w, height=h)
+            entry.insert(0, val)
+            entry.select_range(0, tk.END)
+            entry.focus_set()
+            entry.bind("<Return>", lambda e: save_edit())
+            entry.bind("<FocusOut>", lambda e: self.summary_win.after(200, save_edit))
+            edit_entry_ref[0] = entry
+            edit_item_ref[0] = it
+            edit_col_ref[0] = col
+
+        self.summary_tree.bind("<Double-1>", on_dblclick)
+
+        self.summary_status_var = tk.StringVar(
+            value=f"共 {total} 个通道  |  最后汇总: {gen_time}  |  双击编辑")
+        status_bar = ttk.Label(self.summary_win, textvariable=self.summary_status_var,
+                                relief=tk.SUNKEN, anchor=tk.W,
+                                font=("Microsoft YaHei", 8), padding=(5, 2))
+        status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.set_statusbar(f"总表已生成: {total} 个通道，汇总时间: {gen_time}")
+
+    def _populate_summary_tree(self):
+        """填充总表树形数据"""
+        if not self.summary_tree:
+            return
+        for item in self.summary_tree.get_children():
+            self.summary_tree.delete(item)
+        for ch_id, entry in self.summary_data.items():
+            ch = entry["ch"]
+            update_time = entry.get("update_time", "")
+            ch_type = "子目录" if ch.get("channelType") else "设备通道"
+            self.summary_tree.insert("", tk.END, values=(
+                ch.get("_device_name", ""),
+                ch.get("_device_id", ""),
+                ch.get("gbDeviceId", ""),
+                ch.get("name", ""),
+                ch.get("gbName", ""),
+                ch_type,
+                ch.get("civilCode", ""),
+                ch.get("gbLongitude", 0),
+                ch.get("gbLatitude", 0),
+                ch.get("gbManufacturer", ""),
+                ch.get("id", ""),
+                ch.get("gbModel", ""),
+                ch.get("gbOwner", ""),
+                ch.get("gbAddress", ""),
+                ch.get("gbPassword", ""),
+                update_time,
+            ))
 
     # ---------- 并发分页查询通道 ----------
     def _concurrent_channel_query(self, device_id, page_size=100, progress=None):
@@ -254,7 +990,7 @@ class MainApplication:
     # ========== 设备列表相关 ==========
 
     def do_query_devices(self):
-        """查询全部国标设备"""
+        """查询全部国标设备（并发分页）"""
         if not self.access_token:
             messagebox.showwarning("警告", "请先登录")
             return
@@ -272,54 +1008,63 @@ class MainApplication:
                     "access-token": token,
                     "Content-Type": "application/x-www-form-urlencoded"
                 }
-                all_devices = []
-                page = 1
+                params = {"query": "", "status": ""}
                 count = 100
-                total = 0
 
-                while True:
-                    params = {
-                        "page": page,
-                        "count": count,
-                        "query": "",
-                        "status": ""
-                    }
-                    resp = requests.get(url, headers=headers, params=params, timeout=30)
-
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        # 调试：打印设备查询响应
-                        with open("device_query_debug.log", "a", encoding="utf-8") as _f:
-                            import json as _json_debug
-                            _f.write(f"=== 第{page}页 ===\n状态码: {resp.status_code}\n")
-                            _f.write(f"请求头: {dict(headers)}\n")
-                            _f.write(f"响应JSON: {_json_debug.dumps(data, ensure_ascii=False, indent=2)}\n\n")
-                        if data.get("code") != 0:
-                            self.root.after(0, lambda m=data.get("msg", "未知错误"): self._devices_fail(m))
-                            return
-
-                        inner = data.get("data", {})
-                        devices = inner.get("list", [])
-                        total = inner.get("total", 0)
-                        all_devices.extend(devices)
-
-                        self.root.after(0, lambda p=page: self.set_statusbar(f"正在加载设备第 {p} 页..."))
-
-                        if len(devices) < count or len(all_devices) >= total:
-                            break
-                        page += 1
-                    else:
-                        with open("device_query_debug.log", "a", encoding="utf-8") as _f:
-                            import json as _json_debug2
-                            try:
-                                _f.write(f"=== 错误 ===\n状态码: {resp.status_code}\n")
-                                _f.write(f"请求头: {dict(headers)}\n")
-                                _f.write(f"响应JSON: {_json_debug2.dumps(resp.json(), ensure_ascii=False, indent=2)}\n\n")
-                            except:
-                                _f.write(f"状态码: {resp.status_code}, 响应文本: {resp.text}\n")
-                        msg = resp.json().get("msg", f"HTTP {resp.status_code}")
-                        self.root.after(0, lambda m=msg: self._devices_fail(m))
+                # 先查第1页获取总数
+                try:
+                    r = requests.get(url, headers=headers, params={
+                        **params, "page": 1, "count": count}, timeout=30)
+                    if r.status_code != 200:
+                        self.root.after(0, lambda: self._devices_fail(f"HTTP {r.status_code}"))
                         return
+                    data = r.json()
+                    if data.get("code") != 0:
+                        self.root.after(0, lambda m=data.get("msg", "未知错误"): self._devices_fail(m))
+                        return
+                    inner = data.get("data", {})
+                    first_batch = inner.get("list", [])
+                    total = inner.get("total", 0) or len(first_batch)
+                except Exception as e:
+                    self.root.after(0, lambda e=e: self._devices_fail(str(e)))
+                    return
+
+                if total <= count:
+                    self.all_devices = first_batch
+                    self.root.after(0, lambda: self._devices_success(first_batch, total))
+                    return
+
+                # 并发查询剩余页
+                total_pages = (total + count - 1) // count
+                pages_dict = {1: first_batch}
+                page_range = range(2, total_pages + 1)
+                fetched_count = [len(first_batch)]
+
+                def fetch_page(pg):
+                    try:
+                        resp = requests.get(url, headers=headers, params={
+                            **params, "page": pg, "count": count}, timeout=30)
+                        if resp.status_code == 200:
+                            d = resp.json()
+                            if d.get("code") == 0:
+                                lst = d.get("data", {}).get("list", [])
+                                fetched_count[0] += len(lst)
+                                self.root.after(0, lambda c=fetched_count[0], t=total:
+                                    self.set_statusbar(f"正在查询设备 ({c}/{t})..."))
+                                return pg, lst
+                    except Exception:
+                        pass
+                    return pg, []
+
+                with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                    fut_map = {ex.submit(fetch_page, p): p for p in page_range}
+                    for fut in as_completed(fut_map):
+                        pg, lst = fut.result()
+                        pages_dict[pg] = lst
+
+                all_devices = []
+                for pg in sorted(pages_dict):
+                    all_devices.extend(pages_dict[pg])
 
                 self.all_devices = all_devices
                 self.root.after(0, lambda: self._devices_success(all_devices, total))
@@ -334,19 +1079,34 @@ class MainApplication:
         self.dev_check_vars.clear()
         self.dev_count_var.set(f"设备数: {total}")
 
-        for dev in devices:
-            device_id = dev.get("deviceId", "")
-            name = dev.get("name", "")
-            online = "ON" if dev.get("onLine") else "OFF"
-            model = dev.get("model", dev.get("gbModel", ""))
-            mfr = dev.get("manufacturer", dev.get("gbManufacturer", ""))
-            var = tk.BooleanVar(value=False)
-            values = ("☐", device_id, name, online, model, mfr)
-            item = self.dev_tree.insert("", tk.END, values=values)
-            self.dev_check_vars[item] = var
+        # 分批插入UI，每批500条避免卡死
+        batch_size = 500
+        total_devs = len(devices)
+        inserted = [0]
 
-        self.set_statusbar(f"查询成功 - 共 {total} 个国标设备")
-        self.update_ui_state()
+        def insert_batch():
+            start = inserted[0]
+            end = min(start + batch_size, total_devs)
+            for dev in devices[start:end]:
+                device_id = dev.get("deviceId", "")
+                name = dev.get("name", "")
+                online = "ON" if dev.get("onLine") else "OFF"
+                model = dev.get("model", dev.get("gbModel", ""))
+                mfr = dev.get("manufacturer", dev.get("gbManufacturer", ""))
+                var = tk.BooleanVar(value=False)
+                values = ("☐", device_id, name, online, model, mfr)
+                item = self.dev_tree.insert("", tk.END, values=values)
+                self.dev_check_vars[item] = var
+            inserted[0] = end
+            if inserted[0] < total_devs:
+                pct = int(inserted[0] / total_devs * 100)
+                self.set_statusbar(f"正在渲染设备列表 ({inserted[0]}/{total_devs} {pct}%)...")
+                self.root.after(10, insert_batch)
+            else:
+                self.set_statusbar(f"查询成功 - 共 {total} 个国标设备")
+                self.update_ui_state()
+
+        insert_batch()
 
     def _update_dev_header(self):
         """更新设备列表 ☐ 表头状态"""
@@ -505,9 +1265,9 @@ class MainApplication:
         frame.grid_rowconfigure(0, weight=1)
         frame.grid_columnconfigure(0, weight=1)
 
-        columns = ("☐", "序号", "通道名称", "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID")
+        columns = ("☐", "序号", "通道名称", "治理后名称", "国标编码", "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID")
         tree = ttk.Treeview(frame, columns=columns, show="headings", height=20)
-        col_widths = [30, 40, 200, 80, 100, 80, 80, 120, 80]
+        col_widths = [30, 40, 200, 150, 140, 80, 100, 80, 80, 120, 80]
         for col, w in zip(columns, col_widths):
             tree.heading(col, text=col)
             tree.column(col, width=w, anchor=tk.CENTER, minwidth=w)
@@ -545,6 +1305,8 @@ class MainApplication:
             item = tree.insert("", tk.END, values=(
                 "☐", i,
                 ch.get("name", ""),
+                ch.get("gbName", ""),
+                ch.get("gbDeviceId", ""),
                 "子目录" if ch.get("channelType") else "设备通道",
                 ch.get("civilCode", ""),
                 ch.get("gbLongitude", 0),
@@ -602,12 +1364,22 @@ class MainApplication:
                     return
                 upd = {"gbName": new_val}
                 fld = "名称"
-            elif col == "#5":  # 区域编码
+            elif col == "#4":  # 治理后名称
+                if new_val == ch.get("gbName", ""):
+                    return
+                upd = {"gbName": new_val}
+                fld = "治理后名称"
+            elif col == "#5":  # 国标编码
+                if new_val == ch.get("gbDeviceId", ""):
+                    return
+                upd = {"gbDeviceId": new_val}
+                fld = "国标编码"
+            elif col == "#7":  # 区域编码
                 if new_val == ch.get("civilCode", ""):
                     return
                 upd = {"gbCivilCode": new_val}
                 fld = "区域编码"
-            elif col == "#6":  # 经度
+            elif col == "#8":  # 经度
                 try:
                     nv = float(new_val)
                 except ValueError:
@@ -618,7 +1390,7 @@ class MainApplication:
                     return
                 upd = {"gbLongitude": nv}
                 fld = "经度"
-            elif col == "#7":  # 纬度
+            elif col == "#9":  # 纬度
                 try:
                     nv = float(new_val)
                 except ValueError:
@@ -629,7 +1401,7 @@ class MainApplication:
                     return
                 upd = {"gbLatitude": nv}
                 fld = "纬度"
-            elif col == "#8":  # 厂家
+            elif col == "#10":  # 厂家
                 if new_val == ch.get("gbManufacturer", ""):
                     return
                 upd = {"gbManufacturer": new_val}
@@ -665,7 +1437,7 @@ class MainApplication:
 
         def on_dblclick(event):
             col = tree.identify_column(event.x)
-            if col in ("#1", "#2", "#4", "#9"):
+            if col in ("#1", "#2", "#6", "#11"):
                 return
             cancel_edit()
             it = tree.identify_row(event.y)
@@ -781,6 +1553,7 @@ class MainApplication:
                     d = excel_data[cid]
                     n = d["name"]
                     gn = d.get("gbName", "")
+                    gd = d.get("gbDeviceId", "")
                     c = d["civilCode"]
                     lo = d["gbLongitude"]
                     la = d["gbLatitude"]
@@ -789,7 +1562,7 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
+                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
                         (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                         (la and str(la) != str(ch.get("gbLatitude", 0))) or
                         mf != ch.get("gbManufacturer", "") or
@@ -797,7 +1570,7 @@ class MainApplication:
                         (ow and ow != ch.get("gbOwner", "")) or
                         (ad and ad != ch.get("gbAddress", "")) or
                         (pw and pw != ch.get("gbPassword", ""))):
-                        tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
+                        tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
             if not tasks:
                 messagebox.showinfo("提示", "没有需要修改的数据", parent=win)
                 return
@@ -832,9 +1605,11 @@ class MainApplication:
         updated_channels = []
 
         def do_update(task):
-            ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw = task
+            ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
             upd = {}
             # 对比时优先用 gb 前缀字段（合并后的值）
+            if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+                upd["gbDeviceId"] = gd
             if gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
             elif nn and nn != ch.get("name", ""):
@@ -955,7 +1730,7 @@ class MainApplication:
                     success[0] += 1
                     if ch and it:
                         ch["civilCode"] = new_region
-                        self.root.after(0, lambda i=it: tree.set(i, "#5", new_region))
+                        self.root.after(0, lambda i=it: tree.set(i, "#7", new_region))
                 else:
                     fail[0] += 1
                 done_count[0] += 1
@@ -1038,6 +1813,8 @@ class MainApplication:
             item = tree.insert("", tk.END, values=(
                 "☐", i,
                 ch.get("name", ""),
+                ch.get("gbName", ""),
+                ch.get("gbDeviceId", ""),
                 "子目录" if ch.get("channelType") else "设备通道",
                 ch.get("civilCode", ""),
                 ch.get("gbLongitude", 0),
@@ -1063,10 +1840,12 @@ class MainApplication:
             ch = item_to_ch.get(item)
             if ch:
                 tree.set(item, "#3", ch.get("gbName", ch.get("name", "")))
-                tree.set(item, "#5", ch.get("gbCivilCode", ch.get("civilCode", "")))
-                tree.set(item, "#6", ch.get("gbLongitude", 0))
-                tree.set(item, "#7", ch.get("gbLatitude", 0))
-                tree.set(item, "#8", ch.get("gbManufacturer", ""))
+                tree.set(item, "#4", ch.get("gbName", ""))
+                tree.set(item, "#5", ch.get("gbDeviceId", ""))
+                tree.set(item, "#7", ch.get("gbCivilCode", ch.get("civilCode", "")))
+                tree.set(item, "#8", ch.get("gbLongitude", 0))
+                tree.set(item, "#9", ch.get("gbLatitude", 0))
+                tree.set(item, "#10", ch.get("gbManufacturer", ""))
 
     # ========== 通道查询 ==========
 
@@ -1124,7 +1903,7 @@ class MainApplication:
                         list(ex.map(merge_one, all_channels))
                 except Exception as e:
                     import traceback
-                    print(f"[DEBUG] 查询全局通道异常: {e}")
+                    print(f"查询全局通道异常: {e}")
                     traceback.print_exc()
 
                 self.all_channels = all_channels
@@ -1268,13 +2047,11 @@ class MainApplication:
         """
         # gbId：兼容设备通道(id)和全局通道(gbId)两种字段名
         gb_id_val = channel.get("id") or channel.get("gbId") or 0
-        print(f"[DEBUG] build_channel_body: gbId={gb_id_val!r} (type={type(gb_id_val).__name__})")
         body = {"gbId": gb_id_val}
         # 字段映射：(body里的key, channel里的key, 默认值)
         field_map = [
             ("gbDeviceId", "deviceId", ""),
             ("gatewayDeviceId", "gatewayDeviceId", ""),
-            ("gbName", "name", ""),
             ("gbManufacturer", "gbManufacturer", ""),
             ("gbModel", "gbModel", ""),
             ("gbOwner", "gbOwner", ""),
@@ -1323,7 +2100,6 @@ class MainApplication:
             if val not in (None, "", 0, 0.0):
                 body[body_key] = val
         body.update(updates)
-        print(f"[DEBUG] build_channel_body 完成({len(body)}个字段): body={body}")
         return body
 
     def do_update(self, channel, updates, new_value, item, column):
@@ -1332,13 +2108,7 @@ class MainApplication:
             headers = {"Accept": "*/*", "access-token": self.access_token, "Content-Type": "application/json"}
             body = self.build_channel_body(channel, updates)
             url = f"{host}/api/common/channel/update"
-            print(f"[DEBUG] ===== 开始修改通道 =====")
-            print(f"[DEBUG] 请求URL: {url}")
-            print(f"[DEBUG] 更新的字段: {updates}")
-            print(f"[DEBUG] 完整body: {body}")
             resp = requests.post(url, headers=headers, json=body, timeout=15)
-            print(f"[DEBUG] 响应状态码: {resp.status_code}")
-            print(f"[DEBUG] 响应内容: {resp.text}")
             
             if resp.status_code == 200:
                 resp_data = resp.json()
@@ -1368,7 +2138,6 @@ class MainApplication:
                 self.root.after(0, lambda m=msg: messagebox.showerror("修改失败", m))
         except Exception as e:
             import traceback
-            print(f"[DEBUG] 修改异常: {e}")
             traceback.print_exc()
             self.root.after(0, lambda e=e: messagebox.showerror("修改异常", str(e)))
 
@@ -1649,6 +2418,7 @@ class MainApplication:
                 continue
             new_name = str(row[3] or "").strip()
             new_gbName = str(row[4] if len(row) > 4 else "" or "").strip()
+            new_gbDeviceId = str(row[2] if len(row) > 2 else "" or "").strip()
             new_civil = str(row[6] or "").strip()
             new_lon = str(row[7] or "").strip()
             new_lat = str(row[8] or "").strip()
@@ -1657,7 +2427,7 @@ class MainApplication:
             new_owner = str(row[12] if len(row) > 12 else "" or "").strip()
             new_addr = str(row[13] if len(row) > 13 else "" or "").strip()
             new_pwd = str(row[14] if len(row) > 14 else "" or "").strip()
-            updates_by_id[db_id] = (new_name, new_gbName, new_civil, new_lon, new_lat, new_mfr,
+            updates_by_id[db_id] = (new_name, new_gbName, new_gbDeviceId, new_civil, new_lon, new_lat, new_mfr,
                                      new_model, new_owner, new_addr, new_pwd)
         if not updates_by_id:
             messagebox.showwarning("无数据", "Excel中未找到有效数据")
@@ -1681,7 +2451,7 @@ class MainApplication:
         fail = [0]
 
         def process_one(args):
-            db_id, (new_name, new_gbName, new_civil, new_lon, new_lat, new_mfr,
+            db_id, (new_name, new_gbName, new_gbDeviceId, new_civil, new_lon, new_lat, new_mfr,
                     new_model, new_owner, new_addr, new_pwd) = args
             try:
                 one = requests.get(f"{host}/api/common/channel/one",
@@ -1698,6 +2468,8 @@ class MainApplication:
             except Exception:
                 return False
             updates = {}
+            if new_gbDeviceId and new_gbDeviceId != ch.get("gbDeviceId", ch.get("deviceId", "")):
+                updates["gbDeviceId"] = new_gbDeviceId
             if new_gbName and new_gbName != ch.get("gbName", ""):
                 updates["gbName"] = new_gbName
             elif new_name and new_name != ch.get("name", ""):
@@ -1915,6 +2687,7 @@ class MainApplication:
                     continue
                 excel_data[db_id] = {
                     "name": str(row[3] or "").strip(),
+                    "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(),
                     "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
                     "civilCode": str(row[6] or "").strip(),
                     "gbLongitude": str(row[7] or "").strip(),
@@ -1940,6 +2713,7 @@ class MainApplication:
                     d = excel_data[cid]
                     n = d["name"]
                     gn = d.get("gbName", "")
+                    gd = d.get("gbDeviceId", "")
                     c = d["civilCode"]
                     lo = d["gbLongitude"]
                     la = d["gbLatitude"]
@@ -1948,7 +2722,7 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
+                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
                         (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                         (la and str(la) != str(ch.get("gbLatitude", 0))) or
                         mf != ch.get("gbManufacturer", "") or
@@ -1956,7 +2730,7 @@ class MainApplication:
                         (ow and ow != ch.get("gbOwner", "")) or
                         (ad and ad != ch.get("gbAddress", "")) or
                         (pw and pw != ch.get("gbPassword", ""))):
-                        tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
+                        tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
 
             if not tasks:
                 device_results.append((dev_name, 0, 0))
@@ -1967,8 +2741,10 @@ class MainApplication:
             dev_fail = [0]
 
             def do_one(task):
-                ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw = task
+                ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
                 upd = {}
+                if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+                    upd["gbDeviceId"] = gd
                 if gnn and gnn != ch.get("gbName", ""):
                     upd["gbName"] = gnn
                 elif nn and nn != ch.get("name", ""):
@@ -2077,7 +2853,7 @@ class MainApplication:
             columns = [
                 ("设备名称",   18, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息，不用于匹配"),
                 ("设备ID",     24, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
-                ("国标编码",   10, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
+                ("国标编码",   10, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("通道名称",   25, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("治理后名称", 20, EDITABLE_FILL, GREEN_FONT, "✎ 可修改"),
                 ("通道类型",   10, INFO_FILL,     BLUE_FONT,  "ⓘ 参考信息"),
@@ -2243,7 +3019,7 @@ class MainApplication:
                 did = int(did)
             except:
                 continue
-            excel[did] = {"name": str(row[3] or "").strip(), "gbName": str(row[4] if len(row) > 4 else "" or "").strip(), "civilCode": str(row[6] or "").strip(), "gbLongitude": str(row[7] or "").strip(), "gbLatitude": str(row[8] or "").strip(), "gbManufacturer": str(row[9] or "").strip(),
+            excel[did] = {"name": str(row[3] or "").strip(), "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(), "gbName": str(row[4] if len(row) > 4 else "" or "").strip(), "civilCode": str(row[6] or "").strip(), "gbLongitude": str(row[7] or "").strip(), "gbLatitude": str(row[8] or "").strip(), "gbManufacturer": str(row[9] or "").strip(),
                        "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
                        "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
                        "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
@@ -2256,6 +3032,7 @@ class MainApplication:
             if ch["id"] in excel:
                 n = excel[ch["id"]]["name"]
                 gn = excel[ch["id"]].get("gbName", "")
+                gd = excel[ch["id"]].get("gbDeviceId", "")
                 c = excel[ch["id"]]["civilCode"]
                 lo = excel[ch["id"]]["gbLongitude"]
                 la = excel[ch["id"]]["gbLatitude"]
@@ -2264,7 +3041,7 @@ class MainApplication:
                 ow = excel[ch["id"]].get("gbOwner", "")
                 ad = excel[ch["id"]].get("gbAddress", "")
                 pw = excel[ch["id"]].get("gbPassword", "")
-                if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (c and c != ch.get("civilCode", "")) or
+                if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
                     (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
                     (la and str(la) != str(ch.get("gbLatitude", 0))) or
                     mf != ch.get("gbManufacturer", "") or
@@ -2272,7 +3049,7 @@ class MainApplication:
                     (ow and ow != ch.get("gbOwner", "")) or
                     (ad and ad != ch.get("gbAddress", "")) or
                     (pw and pw != ch.get("gbPassword", ""))):
-                    tasks.append((ch, n, gn, c, lo, la, mf, md, ow, ad, pw))
+                    tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
         if not tasks:
             messagebox.showinfo("提示", "没有需要修改的数据")
             return
@@ -2283,20 +3060,23 @@ class MainApplication:
         threading.Thread(target=self.batch_excel_update, args=(tasks,), daemon=True).start()
 
     def batch_excel_update(self, tasks):
-        success = fail = 0
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token, "Content-Type": "application/json"}
         total = len(tasks)
-        for i, (ch, nn, gnn, nc, lo, la, mf, md, ow, ad, pw) in enumerate(tasks, 1):
-            if self.progress and self.progress.is_cancelled():
-                break
+        success = [0]
+        fail = [0]
+        done_count = [0]
+
+        def do_one(task):
+            ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
             upd = {}
+            if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+                upd["gbDeviceId"] = gd
             if gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
             elif nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
             if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
-                upd["gbCivilCode"] = nc
                 upd["gbCivilCode"] = nc
             if lo and str(lo) != str(ch.get("gbLongitude", 0)):
                 try:
@@ -2320,6 +3100,8 @@ class MainApplication:
                 upd["gbAddress"] = ad
             if pw and pw != ch.get("gbPassword", ""):
                 upd["gbPassword"] = pw
+            if not upd:
+                return True
             try:
                 body = self.build_channel_body(ch, upd)
                 resp = requests.post(f"{host}/api/common/channel/update", headers=headers, json=body, timeout=15)
@@ -2328,14 +3110,24 @@ class MainApplication:
                         ch["name"] = upd["gbName"]
                     if "gbCivilCode" in upd:
                         ch["civilCode"] = upd["gbCivilCode"]
-                    success += 1
-                else:
-                    fail += 1
+                    return True
             except:
-                fail += 1
-            self.root.after(0, lambda c=i, t=total: self.progress.update(c, t, f"正在处理 {c}/{t}"))
+                pass
+            return False
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            fut_map = {executor.submit(do_one, t): t for t in tasks}
+            for fut in as_completed(fut_map):
+                if self.progress and self.progress.is_cancelled():
+                    break
+                if fut.result():
+                    success[0] += 1
+                else:
+                    fail[0] += 1
+                done_count[0] += 1
+                self.root.after(0, lambda c=done_count[0], t=total: self.progress.update(c, t, f"正在处理 {c}/{t}"))
         self.root.after(0, self.progress.close)
-        self.root.after(0, lambda: self._batch_finished(success, fail))
+        self.root.after(0, lambda: self._batch_finished(success[0], fail[0]))
         self.root.after(0, lambda: self.import_btn.configure(state=tk.NORMAL))
 
     # ---------- 退出 ----------
