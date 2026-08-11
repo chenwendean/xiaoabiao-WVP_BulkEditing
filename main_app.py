@@ -25,6 +25,83 @@ except ImportError:
 
 from progress_dialog import ProgressDialog
 
+# ========== 导入列选择 ==========
+IMPORT_COLUMNS = [
+    ("name",        "通道名称",     3),
+    ("gbDeviceId",  "设备国标编号",  2),
+    ("gbName",      "通道国标名称",  4),
+    ("civilCode",   "行政区域",     6),
+    ("gbLongitude", "经度",         7),
+    ("gbLatitude",  "纬度",         8),
+    ("gbManufacturer","厂家",       9),
+    ("gbModel",     "型号",        11),
+    ("gbOwner",     "归属",        12),
+    ("gbAddress",   "地址",        13),
+    ("gbPassword",  "密码",        14),
+]
+
+class ImportColumnSelectDialog:
+    """导入列选择弹窗 — 用户勾选需要修改的列"""
+    def __init__(self, parent):
+        self.result = None
+        win = tk.Toplevel(parent)
+        win.title("选择要修改的列")
+        win.geometry("320x420")
+        win.resizable(False, False)
+        win.transient(parent)
+        win.grab_set()
+        win.focus_force()
+        # 居中
+        win.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - 320) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - 420) // 2
+        win.geometry(f"+{x}+{y}")
+
+        self.vars = {}
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frm, text="导入时将更新勾选的列:", font=("Microsoft YaHei", 10, "bold")
+                  ).pack(anchor=tk.W, pady=(0, 5))
+        ttk.Label(frm, text="未勾选的列将保持原值不变",
+                  font=("Microsoft YaHei", 8), foreground="gray").pack(anchor=tk.W, pady=(0, 8))
+
+        for key, label, _ in IMPORT_COLUMNS:
+            var = tk.BooleanVar(value=True)
+            self.vars[key] = var
+            ttk.Checkbutton(frm, text=label, variable=var).pack(anchor=tk.W, pady=1)
+
+        ttk.Separator(frm, orient="horizontal").pack(fill=tk.X, pady=10)
+
+        btn_frame = ttk.Frame(frm)
+        btn_frame.pack(fill=tk.X)
+
+        def toggle_all():
+            state = not self._all_checked()
+            for v in self.vars.values():
+                v.set(state)
+            all_btn.configure(text="全选" if not state else "取消全选")
+
+        all_btn = ttk.Button(btn_frame, text="取消全选", command=toggle_all, width=10)
+        all_btn.pack(side=tk.LEFT)
+
+        def on_ok():
+            self.result = {k for k, v in self.vars.items() if v.get()}
+            win.destroy()
+
+        def on_cancel():
+            self.result = None
+            win.destroy()
+
+        ttk.Button(btn_frame, text="确定", command=on_ok, width=8).pack(side=tk.RIGHT, padx=(5, 0))
+        ttk.Button(btn_frame, text="取消", command=on_cancel, width=8).pack(side=tk.RIGHT)
+
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+        win.wait_window()
+
+    def _all_checked(self):
+        return all(v.get() for v in self.vars.values())
+
 
 class MainApplication:
     def __init__(self, root, token, user_info, host):
@@ -191,6 +268,11 @@ class MainApplication:
             self.max_workers = val
             self.thread_btn.configure(text=f"并发: {self.max_workers}")
             self.set_statusbar(f"并发线程数已设为 {self.max_workers}")
+
+    def show_column_select_dialog(self):
+        """弹出导入列选择对话框，返回选中的字段名集合；取消返回 None"""
+        dlg = ImportColumnSelectDialog(self.root)
+        return dlg.result
 
     # ========== 缓存文件读写 ==========
 
@@ -1533,6 +1615,7 @@ class MainApplication:
                     continue
                 excel_data[did] = {
                     "name": str(row[3] or "").strip(),
+                    "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(),
                     "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
                     "civilCode": str(row[6] or "").strip(),
                     "gbLongitude": str(row[7] or "").strip(),
@@ -1545,6 +1628,10 @@ class MainApplication:
                 }
             if not excel_data:
                 messagebox.showwarning("无数据", "Excel无有效数据", parent=win)
+                return
+            # 列选择对话框
+            selected = self.show_column_select_dialog()
+            if selected is None:
                 return
             tasks = []
             for ch in channels:
@@ -1562,14 +1649,14 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
-                        (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
-                        (la and str(la) != str(ch.get("gbLatitude", 0))) or
-                        mf != ch.get("gbManufacturer", "") or
-                        (md and md != ch.get("gbModel", "")) or
-                        (ow and ow != ch.get("gbOwner", "")) or
-                        (ad and ad != ch.get("gbAddress", "")) or
-                        (pw and pw != ch.get("gbPassword", ""))):
+                    if (("name" in selected and n and n != ch.get("name", "")) or ("gbName" in selected and gn and gn != ch.get("gbName", "")) or ("gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or ("civilCode" in selected and c and c != ch.get("civilCode", "")) or
+                        ("gbLongitude" in selected and lo and str(lo) != str(ch.get("gbLongitude", 0))) or
+                        ("gbLatitude" in selected and la and str(la) != str(ch.get("gbLatitude", 0))) or
+                        ("gbManufacturer" in selected and mf != ch.get("gbManufacturer", "")) or
+                        ("gbModel" in selected and md and md != ch.get("gbModel", "")) or
+                        ("gbOwner" in selected and ow and ow != ch.get("gbOwner", "")) or
+                        ("gbAddress" in selected and ad and ad != ch.get("gbAddress", "")) or
+                        ("gbPassword" in selected and pw and pw != ch.get("gbPassword", ""))):
                         tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
             if not tasks:
                 messagebox.showinfo("提示", "没有需要修改的数据", parent=win)
@@ -1579,7 +1666,7 @@ class MainApplication:
                 return
             set_st("正在导入...")
             threading.Thread(target=self._win_batch_update,
-                args=(win, tasks, tree, item_to_ch, set_st), daemon=True).start()
+                args=(win, tasks, tree, item_to_ch, set_st, selected), daemon=True).start()
 
         # 绑定按钮
         for child in btn_row.winfo_children():
@@ -1593,7 +1680,7 @@ class MainApplication:
         # 关闭按钮
         ttk.Button(win, text="关闭", command=win.destroy).pack(pady=(0, 8))
 
-    def _win_batch_update(self, win, tasks, tree, item_to_ch, set_st):
+    def _win_batch_update(self, win, tasks, tree, item_to_ch, set_st, selected):
         """窗口内批量提交导入的修改（并发8线程）"""
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token,
@@ -1608,37 +1695,37 @@ class MainApplication:
             ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
             upd = {}
             # 对比时优先用 gb 前缀字段（合并后的值）
-            if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+            if "gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
                 upd["gbDeviceId"] = gd
-            if gnn and gnn != ch.get("gbName", ""):
+            if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
-            elif nn and nn != ch.get("name", ""):
+            elif "gbName" in selected and nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
-            if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
+            if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
-            if lo:
+            if "gbLongitude" in selected and lo:
                 try:
                     val = float(lo)
                     if abs(val - float(ch.get("gbLongitude", 0) or 0)) > 0.000001:
                         upd["gbLongitude"] = val
                 except ValueError:
                     pass
-            if la:
+            if "gbLatitude" in selected and la:
                 try:
                     val = float(la)
                     if abs(val - float(ch.get("gbLatitude", 0) or 0)) > 0.000001:
                         upd["gbLatitude"] = val
                 except ValueError:
                     pass
-            if mf and mf != ch.get("gbManufacturer", ""):
+            if "gbManufacturer" in selected and mf and mf != ch.get("gbManufacturer", ""):
                 upd["gbManufacturer"] = mf
-            if md and md != ch.get("gbModel", ""):
+            if "gbModel" in selected and md and md != ch.get("gbModel", ""):
                 upd["gbModel"] = md
-            if ow and ow != ch.get("gbOwner", ""):
+            if "gbOwner" in selected and ow and ow != ch.get("gbOwner", ""):
                 upd["gbOwner"] = ow
-            if ad and ad != ch.get("gbAddress", ""):
+            if "gbAddress" in selected and ad and ad != ch.get("gbAddress", ""):
                 upd["gbAddress"] = ad
-            if pw and pw != ch.get("gbPassword", ""):
+            if "gbPassword" in selected and pw and pw != ch.get("gbPassword", ""):
                 upd["gbPassword"] = pw
             if not upd:
                 return True, ch, None
@@ -1649,11 +1736,6 @@ class MainApplication:
                 if resp.status_code == 200 and resp.json().get("code") == 0:
                     for k, v in upd.items():
                         ch[k] = v
-                    # 同步更新短名字段，确保 tree 显示刷新
-                    if "gbName" in upd:
-                        ch["name"] = upd["gbName"]
-                    if "gbCivilCode" in upd:
-                        ch["civilCode"] = upd["gbCivilCode"]
                     return True, ch, None
             except Exception:
                 pass
@@ -2120,11 +2202,6 @@ class MainApplication:
                     if dc:
                         for k, v in updates.items():
                             dc[k] = v
-                        # 同步短名字段，确保后续导入/导出比较一致
-                        if "gbName" in updates:
-                            dc["name"] = updates["gbName"]
-                        if "gbCivilCode" in updates:
-                            dc["civilCode"] = updates["gbCivilCode"]
                     self.root.after(0, lambda: self.set_statusbar("修改成功"))
                 else:
                     msg = resp_data.get("msg", f"code={resp_data.get('code')}")
@@ -2435,11 +2512,14 @@ class MainApplication:
         # 确认
         if not messagebox.askyesno("确认", f"检测到 {len(updates_by_id)} 条修改，是否提交?"):
             return
+        selected = self.show_column_select_dialog()
+        if selected is None:
+            return
         self.set_statusbar("正在导入修改...")
         threading.Thread(target=self._do_import_device,
-                         args=(file, updates_by_id), daemon=True).start()
+                         args=(file, updates_by_id, selected), daemon=True).start()
 
-    def _do_import_device(self, file, updates_by_id):
+    def _do_import_device(self, file, updates_by_id, selected):
         """批量提交导入的修改（并发8线程）"""
         host = self.server_host.get().strip().rstrip('/')
         token = self.access_token
@@ -2468,15 +2548,15 @@ class MainApplication:
             except Exception:
                 return False
             updates = {}
-            if new_gbDeviceId and new_gbDeviceId != ch.get("gbDeviceId", ch.get("deviceId", "")):
+            if "gbDeviceId" in selected and new_gbDeviceId and new_gbDeviceId != ch.get("gbDeviceId", ch.get("deviceId", "")):
                 updates["gbDeviceId"] = new_gbDeviceId
-            if new_gbName and new_gbName != ch.get("gbName", ""):
+            if "gbName" in selected and new_gbName and new_gbName != ch.get("gbName", ""):
                 updates["gbName"] = new_gbName
-            elif new_name and new_name != ch.get("name", ""):
+            elif "gbName" in selected and new_name and new_name != ch.get("name", ""):
                 updates["gbName"] = new_name
-            if new_civil and new_civil != ch.get("gbCivilCode", ch.get("civilCode", "")):
+            if "civilCode" in selected and new_civil and new_civil != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 updates["gbCivilCode"] = new_civil
-            if new_lon:
+            if "gbLongitude" in selected and new_lon:
                 try:
                     val = float(new_lon)
                     old = float(ch.get("gbLongitude", 0) or 0)
@@ -2484,7 +2564,7 @@ class MainApplication:
                         updates["gbLongitude"] = val
                 except ValueError:
                     pass
-            if new_lat:
+            if "gbLatitude" in selected and new_lat:
                 try:
                     val = float(new_lat)
                     old = float(ch.get("gbLatitude", 0) or 0)
@@ -2492,15 +2572,15 @@ class MainApplication:
                         updates["gbLatitude"] = val
                 except ValueError:
                     pass
-            if new_mfr and new_mfr != ch.get("gbManufacturer", ""):
+            if "gbManufacturer" in selected and new_mfr and new_mfr != ch.get("gbManufacturer", ""):
                 updates["gbManufacturer"] = new_mfr
-            if new_model and new_model != ch.get("gbModel", ""):
+            if "gbModel" in selected and new_model and new_model != ch.get("gbModel", ""):
                 updates["gbModel"] = new_model
-            if new_owner and new_owner != ch.get("gbOwner", ""):
+            if "gbOwner" in selected and new_owner and new_owner != ch.get("gbOwner", ""):
                 updates["gbOwner"] = new_owner
-            if new_addr and new_addr != ch.get("gbAddress", ""):
+            if "gbAddress" in selected and new_addr and new_addr != ch.get("gbAddress", ""):
                 updates["gbAddress"] = new_addr
-            if new_pwd and new_pwd != ch.get("gbPassword", ""):
+            if "gbPassword" in selected and new_pwd and new_pwd != ch.get("gbPassword", ""):
                 updates["gbPassword"] = new_pwd
             if not updates:
                 return True
@@ -2600,10 +2680,13 @@ class MainApplication:
             return
 
         self.set_statusbar(f"正在批量导入 {len(matched)} 个设备...")
+        selected = self.show_column_select_dialog()
+        if selected is None:
+            return
         threading.Thread(target=self._do_batch_import_by_folder,
-                         args=(matched,), daemon=True).start()
+                         args=(matched, selected), daemon=True).start()
 
-    def _do_batch_import_by_folder(self, matched):
+    def _do_batch_import_by_folder(self, matched, selected):
         """后台执行：逐设备查通道 → 读 Excel → 匹配 → 提交更新"""
         host = self.server_host.get().strip().rstrip('/')
         token = self.access_token
@@ -2722,14 +2805,14 @@ class MainApplication:
                     ow = d.get("gbOwner", "")
                     ad = d.get("gbAddress", "")
                     pw = d.get("gbPassword", "")
-                    if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
-                        (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
-                        (la and str(la) != str(ch.get("gbLatitude", 0))) or
-                        mf != ch.get("gbManufacturer", "") or
-                        (md and md != ch.get("gbModel", "")) or
-                        (ow and ow != ch.get("gbOwner", "")) or
-                        (ad and ad != ch.get("gbAddress", "")) or
-                        (pw and pw != ch.get("gbPassword", ""))):
+                    if (("name" in selected and n and n != ch.get("name", "")) or ("gbName" in selected and gn and gn != ch.get("gbName", "")) or ("gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or ("civilCode" in selected and c and c != ch.get("civilCode", "")) or
+                        ("gbLongitude" in selected and lo and str(lo) != str(ch.get("gbLongitude", 0))) or
+                        ("gbLatitude" in selected and la and str(la) != str(ch.get("gbLatitude", 0))) or
+                        ("gbManufacturer" in selected and mf != ch.get("gbManufacturer", "")) or
+                        ("gbModel" in selected and md and md != ch.get("gbModel", "")) or
+                        ("gbOwner" in selected and ow and ow != ch.get("gbOwner", "")) or
+                        ("gbAddress" in selected and ad and ad != ch.get("gbAddress", "")) or
+                        ("gbPassword" in selected and pw and pw != ch.get("gbPassword", ""))):
                         tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
 
             if not tasks:
@@ -2743,37 +2826,37 @@ class MainApplication:
             def do_one(task):
                 ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
                 upd = {}
-                if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+                if "gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
                     upd["gbDeviceId"] = gd
-                if gnn and gnn != ch.get("gbName", ""):
+                if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                     upd["gbName"] = gnn
-                elif nn and nn != ch.get("name", ""):
+                elif "gbName" in selected and nn and nn != ch.get("name", ""):
                     upd["gbName"] = nn
-                if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
+                if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                     upd["gbCivilCode"] = nc
-                if lo:
+                if "gbLongitude" in selected and lo:
                     try:
                         val = float(lo)
                         if abs(val - float(ch.get("gbLongitude", 0) or 0)) > 0.000001:
                             upd["gbLongitude"] = val
                     except ValueError:
                         pass
-                if la:
+                if "gbLatitude" in selected and la:
                     try:
                         val = float(la)
                         if abs(val - float(ch.get("gbLatitude", 0) or 0)) > 0.000001:
                             upd["gbLatitude"] = val
                     except ValueError:
                         pass
-                if mf and mf != ch.get("gbManufacturer", ""):
+                if "gbManufacturer" in selected and mf and mf != ch.get("gbManufacturer", ""):
                     upd["gbManufacturer"] = mf
-                if md and md != ch.get("gbModel", ""):
+                if "gbModel" in selected and md and md != ch.get("gbModel", ""):
                     upd["gbModel"] = md
-                if ow and ow != ch.get("gbOwner", ""):
+                if "gbOwner" in selected and ow and ow != ch.get("gbOwner", ""):
                     upd["gbOwner"] = ow
-                if ad and ad != ch.get("gbAddress", ""):
+                if "gbAddress" in selected and ad and ad != ch.get("gbAddress", ""):
                     upd["gbAddress"] = ad
-                if pw and pw != ch.get("gbPassword", ""):
+                if "gbPassword" in selected and pw and pw != ch.get("gbPassword", ""):
                     upd["gbPassword"] = pw
                 if not upd:
                     return True
@@ -2784,10 +2867,6 @@ class MainApplication:
                     if resp.status_code == 200 and resp.json().get("code") == 0:
                         for k, v in upd.items():
                             ch[k] = v
-                        if "gbName" in upd:
-                            ch["name"] = upd["gbName"]
-                        if "gbCivilCode" in upd:
-                            ch["civilCode"] = upd["gbCivilCode"]
                         return True
                 except Exception:
                     pass
@@ -3027,6 +3106,10 @@ class MainApplication:
         if not excel:
             messagebox.showwarning("无数据", "Excel无有效数据")
             return
+        # 列选择对话框
+        selected = self.show_column_select_dialog()
+        if selected is None:
+            return
         tasks = []
         for ch in self.all_channels:
             if ch["id"] in excel:
@@ -3041,14 +3124,14 @@ class MainApplication:
                 ow = excel[ch["id"]].get("gbOwner", "")
                 ad = excel[ch["id"]].get("gbAddress", "")
                 pw = excel[ch["id"]].get("gbPassword", "")
-                if ((n and n != ch.get("name", "")) or (gn and gn != ch.get("gbName", "")) or (gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or (c and c != ch.get("civilCode", "")) or
-                    (lo and str(lo) != str(ch.get("gbLongitude", 0))) or
-                    (la and str(la) != str(ch.get("gbLatitude", 0))) or
-                    mf != ch.get("gbManufacturer", "") or
-                    (md and md != ch.get("gbModel", "")) or
-                    (ow and ow != ch.get("gbOwner", "")) or
-                    (ad and ad != ch.get("gbAddress", "")) or
-                    (pw and pw != ch.get("gbPassword", ""))):
+                if (("name" in selected and n and n != ch.get("name", "")) or ("gbName" in selected and gn and gn != ch.get("gbName", "")) or ("gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", ""))) or ("civilCode" in selected and c and c != ch.get("civilCode", "")) or
+                    ("gbLongitude" in selected and lo and str(lo) != str(ch.get("gbLongitude", 0))) or
+                    ("gbLatitude" in selected and la and str(la) != str(ch.get("gbLatitude", 0))) or
+                    ("gbManufacturer" in selected and mf != ch.get("gbManufacturer", "")) or
+                    ("gbModel" in selected and md and md != ch.get("gbModel", "")) or
+                    ("gbOwner" in selected and ow and ow != ch.get("gbOwner", "")) or
+                    ("gbAddress" in selected and ad and ad != ch.get("gbAddress", "")) or
+                    ("gbPassword" in selected and pw and pw != ch.get("gbPassword", ""))):
                     tasks.append((ch, n, gn, gd, c, lo, la, mf, md, ow, ad, pw))
         if not tasks:
             messagebox.showinfo("提示", "没有需要修改的数据")
@@ -3057,9 +3140,9 @@ class MainApplication:
             return
         self.progress = ProgressDialog(self.root, "正在导入修改", len(tasks))
         self.import_btn.configure(state=tk.DISABLED)
-        threading.Thread(target=self.batch_excel_update, args=(tasks,), daemon=True).start()
+        threading.Thread(target=self.batch_excel_update, args=(tasks, selected), daemon=True).start()
 
-    def batch_excel_update(self, tasks):
+    def batch_excel_update(self, tasks, selected):
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token, "Content-Type": "application/json"}
         total = len(tasks)
@@ -3070,35 +3153,35 @@ class MainApplication:
         def do_one(task):
             ch, nn, gnn, gd, nc, lo, la, mf, md, ow, ad, pw = task
             upd = {}
-            if gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
+            if "gbDeviceId" in selected and gd and gd != ch.get("gbDeviceId", ch.get("deviceId", "")):
                 upd["gbDeviceId"] = gd
-            if gnn and gnn != ch.get("gbName", ""):
+            if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
-            elif nn and nn != ch.get("name", ""):
+            elif "gbName" in selected and nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
-            if nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
+            if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
-            if lo and str(lo) != str(ch.get("gbLongitude", 0)):
+            if "gbLongitude" in selected and lo and str(lo) != str(ch.get("gbLongitude", 0)):
                 try:
                     val = float(lo)
                     upd["gbLongitude"] = val
                 except ValueError:
                     pass
-            if la and str(la) != str(ch.get("gbLatitude", 0)):
+            if "gbLatitude" in selected and la and str(la) != str(ch.get("gbLatitude", 0)):
                 try:
                     val = float(la)
                     upd["gbLatitude"] = val
                 except ValueError:
                     pass
-            if mf != ch.get("gbManufacturer", ""):
+            if "gbManufacturer" in selected and mf != ch.get("gbManufacturer", ""):
                 upd["gbManufacturer"] = mf
-            if md and md != ch.get("gbModel", ""):
+            if "gbModel" in selected and md and md != ch.get("gbModel", ""):
                 upd["gbModel"] = md
-            if ow and ow != ch.get("gbOwner", ""):
+            if "gbOwner" in selected and ow and ow != ch.get("gbOwner", ""):
                 upd["gbOwner"] = ow
-            if ad and ad != ch.get("gbAddress", ""):
+            if "gbAddress" in selected and ad and ad != ch.get("gbAddress", ""):
                 upd["gbAddress"] = ad
-            if pw and pw != ch.get("gbPassword", ""):
+            if "gbPassword" in selected and pw and pw != ch.get("gbPassword", ""):
                 upd["gbPassword"] = pw
             if not upd:
                 return True
@@ -3106,10 +3189,6 @@ class MainApplication:
                 body = self.build_channel_body(ch, upd)
                 resp = requests.post(f"{host}/api/common/channel/update", headers=headers, json=body, timeout=15)
                 if resp.status_code == 200 and resp.json().get("code") == 0:
-                    if "gbName" in upd:
-                        ch["name"] = upd["gbName"]
-                    if "gbCivilCode" in upd:
-                        ch["civilCode"] = upd["gbCivilCode"]
                     return True
             except:
                 pass
