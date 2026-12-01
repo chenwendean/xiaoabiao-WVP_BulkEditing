@@ -15,7 +15,7 @@ def main():
         # 清除登录窗口内容，复用同一个 root
         for w in login_window.root.winfo_children():
             w.destroy()
-        login_window.root.title("WVP通道管理工具 v7.2 by Xiaoabiao")
+        login_window.root.title("WVP通道管理工具 v7.5 by Xiaoabiao")
         MainApplication(login_window.root, token, user, host)
 
     login_window = LoginWindow(on_success_callback=on_login_success)

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.2 - 新增 gbDeviceId 编辑支持
+v7.5 - 重复国标编码筛选 + 批量分配编码（前17位+序号）
 """
 
 import tkinter as tk
@@ -24,6 +24,20 @@ except ImportError:
     HAS_OPENPYXL = False
 
 from progress_dialog import ProgressDialog
+
+# Excel 导出行颜色：在线=浅绿，离线=浅红
+EXCEL_ON_COLOR = "C8E6C9"
+EXCEL_OFF_COLOR = "FFCDD2"
+
+
+def apply_excel_row_status(ws, row_idx, ncols, is_online):
+    """按在线/离线给 Excel 数据行整行填充颜色"""
+    if not HAS_OPENPYXL:
+        return
+    color = EXCEL_ON_COLOR if is_online else EXCEL_OFF_COLOR
+    fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+    for c in range(1, ncols + 1):
+        ws.cell(row=row_idx, column=c).fill = fill
 
 # ========== 导入列选择 ==========
 IMPORT_COLUMNS = [
@@ -179,6 +193,8 @@ class MainApplication:
                                       command=self.set_max_workers, width=10)
         self.thread_btn.pack(side=tk.RIGHT, padx=5)
         ttk.Button(top_bar, text="退出登录", command=self.logout).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(top_bar, text="🔁 重复编码",
+                   command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=5)
         ttk.Separator(self.root, orient='horizontal').pack(fill=tk.X, padx=10, pady=(2, 0))
 
         # ========== 主内容区域：左侧设备列表 + 右侧通道列表 ==========
@@ -201,20 +217,47 @@ class MainApplication:
         self.dev_count_var = tk.StringVar(value="设备数: -")
         ttk.Label(dev_toolbar, textvariable=self.dev_count_var, foreground="gray").pack(side=tk.RIGHT, padx=5)
 
+        # 搜索栏（设备名称 / 设备ID / 通道国标编码 模糊搜索）
+        search_row = ttk.Frame(left_frame)
+        search_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(search_row, text="🔍", font=("Microsoft YaHei", 11)).pack(side=tk.LEFT)
+        # 按钮先靠右打包，避免窗口变窄时被挤出可视区域
+        ttk.Button(search_row, text="重复编码", width=9,
+                   command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(search_row, text="清除", width=6,
+                   command=self._clear_search).pack(side=tk.RIGHT, padx=(4, 0))
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(search_row, textvariable=self.search_var,
+                                      font=("Microsoft YaHei", 9))
+        self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
+        self.search_entry.bind("<Return>", lambda e: self._run_search())
+        # 搜索状态（不占位，显示在状态栏）
+        self._search_timer = None
+        self._search_seq = 0
+        self._dev_all_items = []
+        self.search_result_win = None
+        self.search_result_tree = None
+        self.search_status_var = None
+        self.search_result_map = {}
+        self.search_var.trace_add("write", self._on_search_changed)
+
         # 设备列表（带复选框 + 状态/型号/厂家）
         dev_tree_frame = ttk.Frame(left_frame)
         dev_tree_frame.pack(fill=tk.BOTH, expand=True)
         dev_tree_frame.grid_rowconfigure(0, weight=1)
         dev_tree_frame.grid_columnconfigure(0, weight=1)
 
-        dev_columns = ("☐", "设备ID", "名称", "在线", "型号", "厂家")
+        dev_columns = ("☐", "设备ID", "名称", "状态", "型号", "厂家")
         self.dev_tree = ttk.Treeview(dev_tree_frame, columns=dev_columns, show="headings",
                                       selectmode="browse", height=15)
-        dev_col_widths = {"☐": 30, "设备ID": 160, "名称": 120, "在线": 45, "型号": 80, "厂家": 80}
+        dev_col_widths = {"☐": 30, "设备ID": 160, "名称": 120, "状态": 55, "型号": 80, "厂家": 80}
         for col in dev_columns:
             w = dev_col_widths.get(col, 80)
             self.dev_tree.heading(col, text=col)
             self.dev_tree.column(col, width=w, anchor=tk.CENTER, minwidth=w)
+        # 在线/离线状态颜色区分
+        self.dev_tree.tag_configure("dev_online", background="#E8F5E9", foreground="#1B5E20")
+        self.dev_tree.tag_configure("dev_offline", background="#FFEBEE", foreground="#B71C1C")
         # 点击 ☐ 表头 = 全选/取消全选
         self.dev_tree.heading("#1", command=self.toggle_dev_select_all)
 
@@ -273,6 +316,625 @@ class MainApplication:
         """弹出导入列选择对话框，返回选中的字段名集合；取消返回 None"""
         dlg = ImportColumnSelectDialog(self.root)
         return dlg.result
+
+    # ========== 全局模糊搜索（设备名称 / 设备ID / 通道国标编码）==========
+
+    def _on_search_changed(self, *args):
+        """输入变化：防抖 350ms 后触发搜索"""
+        if getattr(self, "_search_timer", None):
+            try:
+                self.root.after_cancel(self._search_timer)
+            except Exception:
+                pass
+        self._search_timer = self.root.after(350, self._run_search)
+
+    def _clear_search(self):
+        self.search_var.set("")
+
+    def _run_search(self):
+        kw = self.search_var.get().strip()
+        # 1) 设备列表本地模糊过滤：设备名称 / 设备ID
+        self._filter_device_list(kw)
+        # 2) 通道搜索：国标编码(gbDeviceId) / 通道名称(gbName) 等，异步查服务端
+        self._search_seq += 1
+        seq = self._search_seq
+        if not kw:
+            self._close_search_results()
+            self.set_statusbar("已清除搜索")
+            return
+        self.set_statusbar(f"正在搜索: {kw} ...")
+        threading.Thread(target=self._search_channels_worker,
+                         args=(kw, seq), daemon=True).start()
+
+    def _filter_device_list(self, kw):
+        """按关键字(设备名称/设备ID)过滤左侧设备列表；空关键字恢复全部"""
+        kw_l = kw.lower()
+        for item in getattr(self, "_dev_all_items", []):
+            if not self.dev_tree.exists(item):
+                continue
+            if not kw_l:
+                self.dev_tree.reattach(item, "", "end")
+                continue
+            vals = self.dev_tree.item(item, "values")
+            match = any(kw_l in str(vals[i]).lower()
+                        for i in (1, 2) if i < len(vals))
+            if match:
+                self.dev_tree.reattach(item, "", "end")
+            else:
+                self.dev_tree.detach(item)
+        if kw_l:
+            shown = len(self.dev_tree.get_children())
+            self.dev_count_var.set(f"匹配设备: {shown}")
+        elif self.all_devices:
+            self.dev_count_var.set(f"设备数: {len(self.all_devices)}")
+
+    def _search_channels_worker(self, kw, seq):
+        """后台调用 /api/common/channel/list 模糊搜索通道"""
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token}
+        rows = []
+        try:
+            resp = requests.get(f"{host}/api/common/channel/list", headers=headers,
+                                params={"page": 1, "count": 200, "query": kw},
+                                timeout=30)
+            if resp.status_code == 200:
+                d = resp.json()
+                if d.get("code") == 0:
+                    rows = (d.get("data") or {}).get("list", []) or []
+        except Exception:
+            rows = []
+        self.root.after(0, lambda: self._show_search_results(kw, rows, seq))
+
+    def _device_of_channel(self, ch):
+        """根据通道的 dataDeviceId 找到所属国标设备"""
+        # 本地缓存兜底行自带设备信息
+        if ch.get("_device_id") or ch.get("_device_name"):
+            return {"deviceId": ch.get("_device_id", ""),
+                    "name": ch.get("_device_name", "")}
+        did = ch.get("dataDeviceId")
+        if did in (None, "", 0):
+            return None
+        for dev in self.all_devices:
+            if str(dev.get("id", "")) == str(did):
+                return dev
+        return None
+
+    def _search_local_cache(self, kw):
+        """服务端没搜到时，退回本地缓存的通道（设备名称/设备ID/国标编码/通道名称模糊匹配）"""
+        kw_l = kw.lower()
+        out = []
+        for row in getattr(self, "summary_cache", []) or []:
+            hay = " ".join(str(row.get(k, "")) for k in (
+                "device_name", "device_id", "gbDeviceId", "name", "gbName", "civilCode"))
+            if kw_l in hay.lower():
+                out.append({
+                    "gbId": row.get("id", ""),
+                    "gbDeviceId": row.get("gbDeviceId", "") or row.get("device_id", ""),
+                    "gbName": row.get("gbName", "") or row.get("name", ""),
+                    "gbCivilCode": row.get("civilCode", ""),
+                    "gbManufacturer": row.get("gbManufacturer", ""),
+                    "_device_name": row.get("device_name", ""),
+                    "_device_id": row.get("device_id", ""),
+                })
+        return out
+
+    def _show_search_results(self, kw, rows, seq):
+        if seq != self._search_seq:
+            return  # 已有更新的搜索，丢弃过期结果
+        from_cache = False
+        if not rows:
+            rows = self._search_local_cache(kw)
+            from_cache = bool(rows)
+        if not rows:
+            self._close_search_results()
+            self.set_statusbar(f"未找到与 '{kw}' 匹配的通道")
+            return
+        if self.search_result_win is None or not self.search_result_win.winfo_exists():
+            self._create_search_result_window()
+        suffix = "（本地缓存）" if from_cache else ""
+        self.search_result_win.title(
+            f"搜索结果 - “{kw}”  (匹配 {len(rows)} 条通道{suffix})")
+        tree = self.search_result_tree
+        tree.delete(*tree.get_children())
+        self.search_result_map.clear()
+        for ch in rows:
+            dev = self._device_of_channel(ch)
+            dev_name = dev.get("name", "") if dev else ""
+            dev_id = dev.get("deviceId", "") if dev else ""
+            gb_device_id = ch.get("gbDeviceId", "") or dev_id or ""
+            item = tree.insert("", tk.END, values=(
+                dev_name, dev_id,
+                ch.get("gbName", ""),
+                gb_device_id,
+                ch.get("gbCivilCode", ""),
+                ch.get("gbManufacturer", ""),
+                ch.get("gbId", ch.get("id", "")),
+            ))
+            self.search_result_map[item] = (dev_id, dev_name, gb_device_id)
+        self.search_result_win.deiconify()
+        self.search_result_win.lift()
+        if self.search_status_var:
+            self.search_status_var.set(
+                f"匹配 {len(rows)} 条通道{suffix} · 双击查看该设备的完整通道列表")
+        self.set_statusbar(f"搜索 '{kw}': {len(rows)} 条通道匹配{suffix}")
+
+    def _create_search_result_window(self):
+        win = tk.Toplevel(self.root)
+        win.title("搜索结果")
+        win.geometry("1000x520")
+        win.minsize(800, 360)
+        self.search_result_win = win
+
+        def on_close():
+            win.withdraw()  # 保留实例，便于复用
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+        top = ttk.Frame(win)
+        top.pack(fill=tk.X, padx=10, pady=(8, 0))
+        ttk.Label(top, text="通道搜索结果", font=("Microsoft YaHei", 11, "bold")).pack(side=tk.LEFT)
+        self.search_status_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.search_status_var,
+                  foreground="gray").pack(side=tk.RIGHT)
+
+        frame = ttk.Frame(win)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+        columns = ("设备名称", "设备ID", "治理后名称", "国标编码",
+                   "区域编码", "厂家", "数据库ID")
+        widths = [150, 180, 220, 180, 100, 120, 80]
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
+        for c, w in zip(columns, widths):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor=tk.CENTER, minwidth=w)
+        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.search_result_tree = tree
+
+        def on_dbl(event):
+            it = tree.identify_row(event.y)
+            if not it or it not in self.search_result_map:
+                return
+            dev_id, dev_name, gb_device_id = self.search_result_map[it]
+            if not dev_id:
+                messagebox.showinfo("提示",
+                    "该通道未关联到国标设备（可能是推流/拉流代理通道）", parent=win)
+                return
+            self.set_statusbar(f"正在加载设备 {dev_name} 的通道...")
+            threading.Thread(target=self._open_device_window,
+                             args=(dev_id, dev_name, gb_device_id),
+                             daemon=True).start()
+
+        tree.bind("<Double-1>", on_dbl)
+
+    def _close_search_results(self):
+        if (self.search_result_win is not None
+                and self.search_result_win.winfo_exists()):
+            self.search_result_win.withdraw()
+
+    # ========== 重复国标编码筛选 / 数据治理 ==========
+
+    def show_duplicate_codes(self):
+        """拉取全部通道，检测并列出重复的国标编码（gbDeviceId）"""
+        if not self.access_token:
+            messagebox.showwarning("警告", "请先登录")
+            return
+        self.set_statusbar("正在拉取全部通道，检测重复国标编码...")
+        threading.Thread(target=self._dup_fetch_worker, daemon=True).start()
+
+    def _fetch_all_common_channels(self, progress=None):
+        """并发分页拉取全部全局通道"""
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token}
+        url = f"{host}/api/common/channel/list"
+        count = 1000
+        first = requests.get(url, headers=headers,
+                             params={"page": 1, "count": count, "query": ""},
+                             timeout=30).json()
+        if first.get("code") != 0:
+            raise RuntimeError(first.get("msg", "查询失败"))
+        data = first.get("data", {}) or {}
+        first_batch = data.get("list", []) or []
+        total = data.get("total", 0) or len(first_batch)
+        if total <= count:
+            return first_batch
+        pages = (total + count - 1) // count
+        result = {1: first_batch}
+
+        def fetch(p):
+            try:
+                d = requests.get(url, headers=headers,
+                                 params={"page": p, "count": count, "query": ""},
+                                 timeout=30).json()
+                if d.get("code") == 0:
+                    return p, (d.get("data", {}) or {}).get("list", []) or []
+            except Exception:
+                pass
+            return p, []
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futs = {ex.submit(fetch, p): p for p in range(2, pages + 1)}
+            for fut in as_completed(futs):
+                p, lst = fut.result()
+                result[p] = lst
+                if progress:
+                    progress(len(result), pages)
+        out = []
+        for p in sorted(result):
+            out.extend(result[p])
+        return out
+
+    def _dup_fetch_worker(self):
+        try:
+            def prog(c, t):
+                self.root.after(0, lambda c=c, t=t:
+                    self.set_statusbar(f"拉取通道 {c}/{t} 页..."))
+            rows = self._fetch_all_common_channels(progress=prog)
+        except Exception as e:
+            self.root.after(0, lambda e=e: messagebox.showerror("失败", f"拉取通道失败: {e}"))
+            return
+        self.root.after(0, lambda: self._show_duplicate_window(rows))
+
+    def _show_duplicate_window(self, rows):
+        devmap = {}
+        for d in self.all_devices:
+            if d.get("id") is not None:
+                devmap[str(d.get("id"))] = d
+        groups = {}
+        for ch in rows:
+            code = str(ch.get("gbDeviceId") or "").strip()
+            if code:
+                groups.setdefault(code, []).append(ch)
+        dups = [(code, lst) for code, lst in groups.items() if len(lst) > 1]
+        if not dups:
+            messagebox.showinfo("提示", "未发现重复的国标编码")
+            self.set_statusbar("未发现重复国标编码")
+            return
+        dups.sort(key=lambda x: (-len(x[1]), x[0]))
+        recs = []
+        for gi, (code, lst) in enumerate(dups):
+            for ch in lst:
+                dev = devmap.get(str(ch.get("dataDeviceId")))
+                is_on = str(ch.get("gbStatus") or ch.get("status") or "").upper() == "ON"
+                recs.append({
+                    "group": gi,
+                    "ch": ch,
+                    "code": code,
+                    "count": len(lst),
+                    "dev_name": dev.get("name", "") if dev else "",
+                    "dev_id": dev.get("deviceId", "") if dev else "",
+                    "name": ch.get("name", "") or ch.get("gbName", ""),
+                    "gb_name": ch.get("gbName", ""),
+                    "gateway": ch.get("gatewayDeviceId", ""),
+                    "civil": ch.get("gbCivilCode", ""),
+                    "mfr": ch.get("gbManufacturer", ""),
+                    "status": "在线" if is_on else "离线",
+                    "gb_id": ch.get("gbId", ""),
+                })
+        self._dup_rows = recs
+        self._dup_groups = len(dups)
+
+        old = getattr(self, "dup_win", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        self.dup_win = win
+        win.title(f"重复国标编码 - {len(dups)} 组 / {len(recs)} 个通道")
+        win.geometry("1180x650")
+        win.minsize(950, 450)
+
+        top = ttk.Frame(win)
+        top.pack(fill=tk.X, padx=10, pady=(8, 0))
+        ttk.Label(top, text=f"重复国标编码：{len(dups)} 组，共 {len(recs)} 个通道",
+                  font=("Microsoft YaHei", 11, "bold")).pack(side=tk.LEFT)
+        self.dup_status_var = tk.StringVar(value="导出后修改「国标编码」再导入即可治理")
+        ttk.Label(top, textvariable=self.dup_status_var,
+                  foreground="gray").pack(side=tk.RIGHT)
+
+        btn = ttk.Frame(win)
+        btn.pack(fill=tk.X, padx=10, pady=(5, 0))
+        ttk.Button(btn, text="导出Excel", command=self._dup_export).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(btn, text="导入Excel(治理)", command=self._dup_import).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn, text="批量改编码(选中)", command=self._dup_batch_assign).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn, text="刷新", command=self.show_duplicate_codes).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        ttk.Label(btn, text="Ctrl/Shift 可多选；双击可打开所属设备通道",
+                  foreground="gray").pack(side=tk.RIGHT, padx=8)
+
+        frame = ttk.Frame(win)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+        columns = ("序号", "国标编码", "重复数", "设备名称", "设备ID", "通道名称",
+                   "治理后名称", "网关编码", "区域编码", "厂家", "状态", "数据库ID")
+        widths = [50, 180, 55, 160, 180, 200, 200, 180, 90, 100, 55, 80]
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=20)
+        for c, w in zip(columns, widths):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor=tk.CENTER, minwidth=w)
+        tree.tag_configure("dup_a", background="#FFF3E0")
+        tree.tag_configure("dup_b", background="#E8EAF6")
+        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.dup_tree = tree
+        self._dup_item_map = {}
+        for i, r in enumerate(recs, 1):
+            tag = "dup_a" if r["group"] % 2 == 0 else "dup_b"
+            it = tree.insert("", tk.END, values=(
+                i, r["code"], r["count"], r["dev_name"], r["dev_id"], r["name"],
+                r["gb_name"], r["gateway"], r["civil"], r["mfr"], r["status"],
+                r["gb_id"]), tags=(tag,))
+            self._dup_item_map[it] = r
+
+        def on_dbl(event):
+            it = tree.identify_row(event.y)
+            r = self._dup_item_map.get(it)
+            if not r or not r.get("dev_id"):
+                return
+            self.set_statusbar(f"正在加载设备 {r['dev_name']} 的通道...")
+            threading.Thread(target=self._open_device_window,
+                             args=(r["dev_id"], r["dev_name"], r["code"]),
+                             daemon=True).start()
+        tree.bind("<Double-1>", on_dbl)
+
+        self.set_statusbar(f"重复国标编码：{len(dups)} 组 / {len(recs)} 个通道")
+
+    def _dup_export(self):
+        rows = getattr(self, "_dup_rows", None)
+        if not rows:
+            messagebox.showwarning("提示", "没有可导出的重复数据")
+            return
+        if not HAS_OPENPYXL:
+            messagebox.showerror("缺少库", "请安装 openpyxl: pip install openpyxl")
+            return
+        f = filedialog.asksaveasfilename(defaultextension=".xlsx",
+            filetypes=[("Excel", "*.xlsx")], title="导出重复国标编码",
+            initialfile="重复国标编码.xlsx")
+        if not f:
+            return
+        try:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "重复国标编码"
+            headers = ["序号", "国标编码", "重复数", "设备名称", "设备ID", "通道名称",
+                       "治理后名称", "网关编码", "区域编码", "厂家", "状态", "数据库ID"]
+            for c, h in enumerate(headers, 1):
+                cell = ws.cell(row=1, column=c, value=h)
+                cell.fill = PatternFill(start_color="C62828", end_color="C62828", fill_type="solid")
+                cell.font = Font(color="FFFFFF", bold=True)
+                cell.alignment = Alignment(horizontal="center")
+            for i, r in enumerate(rows, 1):
+                vals = [i, r["code"], r["count"], r["dev_name"], r["dev_id"], r["name"],
+                        r["gb_name"], r["gateway"], r["civil"], r["mfr"], r["status"],
+                        r["gb_id"]]
+                for j, v in enumerate(vals, 1):
+                    ws.cell(row=i + 1, column=j, value=v)
+                color = "FFF3E0" if r["group"] % 2 == 0 else "E8EAF6"
+                fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+                for j in range(1, len(vals) + 1):
+                    ws.cell(row=i + 1, column=j).fill = fill
+            for i, w in enumerate([6, 20, 7, 20, 22, 24, 24, 22, 12, 14, 7, 10], 1):
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = w
+            wb.save(f)
+            if getattr(self, "dup_status_var", None):
+                self.dup_status_var.set(f"已导出: {os.path.basename(f)}")
+            self.set_statusbar(f"已导出重复国标编码: {os.path.basename(f)}")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+
+    def _dup_import(self):
+        if not HAS_OPENPYXL:
+            messagebox.showerror("缺少库", "请安装 openpyxl: pip install openpyxl")
+            return
+        f = filedialog.askopenfilename(title="选择修改后的重复编码Excel",
+            filetypes=[("Excel", "*.xlsx")])
+        if not f:
+            return
+        try:
+            wb = load_workbook(f)
+            ws = wb.active
+        except Exception as e:
+            messagebox.showerror("读取失败", str(e))
+            return
+        header = [str(c.value).strip() if c.value is not None else "" for c in ws[1]]
+        if "国标编码" not in header or "数据库ID" not in header:
+            messagebox.showerror("格式错误", "Excel 需包含「国标编码」和「数据库ID」两列（请使用本窗口导出模板）")
+            return
+        i_code = header.index("国标编码")
+        i_id = header.index("数据库ID")
+        updates = {}
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not row or len(row) <= max(i_code, i_id):
+                continue
+            gid = row[i_id]
+            code = str(row[i_code] or "").strip()
+            if gid in (None, "") or not code:
+                continue
+            try:
+                gid = int(float(gid))
+            except Exception:
+                continue
+            updates[gid] = code
+        if not updates:
+            messagebox.showwarning("无数据", "未读取到有效数据")
+            return
+        if not messagebox.askyesno("确认",
+                f"将按「数据库ID」匹配，更新 {len(updates)} 个通道的国标编码，\n是否继续？"):
+            return
+        self.set_statusbar(f"正在治理 {len(updates)} 条国标编码...")
+        threading.Thread(target=self._dup_import_worker, args=(updates,), daemon=True).start()
+
+    def _dup_import_worker(self, updates):
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token,
+                   "Content-Type": "application/json"}
+        total = len(updates)
+        done = [0]
+        ok = [0]
+        fail = [0]
+        skipped = [0]
+
+        def one(item):
+            gid, code = item
+            try:
+                j = requests.get(f"{host}/api/common/channel/one", headers=headers,
+                                 params={"id": gid}, timeout=15).json()
+                if j.get("code") != 0:
+                    return "fail"
+                ch = j.get("data")
+                if not ch or not isinstance(ch, dict):
+                    return "fail"
+                old = str(ch.get("gbDeviceId") or "").strip()
+                if code == old:
+                    return "skip"
+                body = self.build_channel_body(ch, {"gbDeviceId": code})
+                r = requests.post(f"{host}/api/common/channel/update",
+                                  headers=headers, json=body, timeout=15)
+                if r.status_code == 200 and r.json().get("code") == 0:
+                    return "ok"
+            except Exception:
+                pass
+            return "fail"
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futs = {ex.submit(one, it): it for it in updates.items()}
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res == "ok":
+                    ok[0] += 1
+                elif res == "skip":
+                    skipped[0] += 1
+                else:
+                    fail[0] += 1
+                done[0] += 1
+                if done[0] % 10 == 0 or done[0] == total:
+                    self.root.after(0, lambda d=done[0], t=total:
+                        self.set_statusbar(f"治理中 {d}/{t}..."))
+        msg = f"成功 {ok[0]} 条\n未变 {skipped[0]} 条\n失败 {fail[0]} 条"
+        self.root.after(0, lambda m=msg: messagebox.showinfo("治理结果", m))
+        self.root.after(0, lambda: self.set_statusbar(
+            f"治理完成: 成功 {ok[0]}, 失败 {fail[0]}"))
+        if ok[0] > 0:
+            self.root.after(300, self.show_duplicate_codes)
+
+    # ========== 批量分配国标编码（前17位 + 3位序号）==========
+
+    def _batch_assign_gb_codes(self, parent, channels, on_done=None):
+        """为一批通道按「前17位 + 001~999 序号」批量分配国标编码"""
+        channels = [c for c in channels if isinstance(c, dict)]
+        if not channels:
+            messagebox.showwarning("提示", "请先勾选/选择要修改的通道", parent=parent)
+            return
+        if len(channels) > 999:
+            messagebox.showerror("错误", f"一次最多分配 999 个通道（当前 {len(channels)} 个）",
+                                 parent=parent)
+            return
+        prefix = simpledialog.askstring("批量修改国标编码",
+            f"已选择 {len(channels)} 个通道\n请输入国标编码前 17 位（数字）:",
+            parent=parent)
+        if prefix is None:
+            return
+        prefix = prefix.strip()
+        if len(prefix) != 17 or not prefix.isdigit():
+            messagebox.showerror("错误", "前 17 位必须是 17 个数字", parent=parent)
+            return
+        start = simpledialog.askinteger("起始序号",
+            "请输入起始序号（1-999，默认 1）:", initialvalue=1,
+            minvalue=1, maxvalue=999, parent=parent)
+        if start is None:
+            return
+        if start + len(channels) - 1 > 999:
+            messagebox.showerror("错误",
+                f"起始 {start} + {len(channels)} 个已超过 999", parent=parent)
+            return
+        plan = []
+        for i, ch in enumerate(channels):
+            new_code = prefix + f"{start + i:03d}"
+            plan.append((ch, new_code))
+        lines = [f"{ch.get('gbDeviceId') or ch.get('deviceId') or '(空)'}  →  {nc}"
+                 for ch, nc in plan[:6]]
+        more = f"\n... 共 {len(plan)} 条" if len(plan) > 6 else ""
+        if not messagebox.askyesno("确认",
+                f"将为 {len(plan)} 个通道分配国标编码：\n" + "\n".join(lines) + more
+                + "\n\n是否提交？", parent=parent):
+            return
+        self.set_statusbar(f"正在批量分配国标编码 {len(plan)} 条...")
+        threading.Thread(target=self._batch_assign_gb_worker,
+                         args=(plan, on_done), daemon=True).start()
+
+    def _batch_assign_gb_worker(self, plan, on_done=None):
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token,
+                   "Content-Type": "application/json"}
+        total = len(plan)
+        done = [0]
+        ok = [0]
+        fail = [0]
+        fail_codes = []
+
+        def one(item):
+            ch, new_code = item
+            try:
+                body = self.build_channel_body(ch, {"gbDeviceId": new_code})
+                r = requests.post(f"{host}/api/common/channel/update",
+                                  headers=headers, json=body, timeout=15)
+                if r.status_code == 200 and r.json().get("code") == 0:
+                    self._sync_after_update(ch, {"gbDeviceId": new_code})
+                    return True
+            except Exception:
+                pass
+            return False
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futs = {ex.submit(one, it): it for it in plan}
+            for fut in as_completed(futs):
+                ch, new_code = futs[fut]
+                if fut.result():
+                    ok[0] += 1
+                else:
+                    fail[0] += 1
+                    if len(fail_codes) < 20:
+                        fail_codes.append(f"{ch.get('gbDeviceId') or ch.get('deviceId')} → {new_code}")
+                done[0] += 1
+                if done[0] % 10 == 0 or done[0] == total:
+                    self.root.after(0, lambda d=done[0], t=total:
+                        self.set_statusbar(f"分配国标编码中 {d}/{t}..."))
+        msg = f"成功 {ok[0]} 条，失败 {fail[0]} 条"
+        if fail_codes:
+            msg += "\n\n失败示例（前20）:\n" + "\n".join(fail_codes)
+        self.root.after(0, lambda m=msg: messagebox.showinfo("批量改编码结果", m))
+        self.root.after(0, lambda: self.set_statusbar(
+            f"批量改编码完成: 成功 {ok[0]}, 失败 {fail[0]}"))
+        if ok[0] > 0 and on_done:
+            self.root.after(300, on_done)
+
+    def _win_batch_gb_code(self, win, tree, check_vars, item_to_ch):
+        """设备通道窗口：对勾选的通道批量分配国标编码"""
+        channels = [item_to_ch[it] for it, var in check_vars.items()
+                    if var.get() and it in item_to_ch]
+        self._batch_assign_gb_codes(win, channels,
+            on_done=lambda: self._refresh_win_tree(tree, None, item_to_ch))
+
+    def _dup_batch_assign(self):
+        """重复编码窗口：对选中的行批量分配国标编码"""
+        tree = getattr(self, "dup_tree", None)
+        if not tree:
+            return
+        chans = []
+        for it in tree.selection():
+            r = self._dup_item_map.get(it)
+            if r and r.get("ch"):
+                chans.append(r["ch"])
+        self._batch_assign_gb_codes(getattr(self, "dup_win", None), chans,
+                                    on_done=self.show_duplicate_codes)
 
     # ========== 缓存文件读写 ==========
 
@@ -853,7 +1515,7 @@ class MainApplication:
             vals = self.summary_tree.item(it, "values")
             if not vals:
                 return
-            db_id_in_tree = vals[9]
+            db_id_in_tree = vals[10]
             ch_id = None
             ch_info = None
             for cid, entry in self.summary_data.items():
@@ -918,8 +1580,7 @@ class MainApplication:
                     self.summary_tree.set(it, col, new_val)
                     for k, v in upd.items():
                         ch_info[k] = v
-                    if "gbName" in upd:
-                        ch_info["name"] = upd["gbName"]
+                    self._sync_after_update(ch_info, upd)
                     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     self.summary_tree.set(it, "#16", now)
                     if ch_id:
@@ -1159,12 +1820,14 @@ class MainApplication:
     def _devices_success(self, devices, total):
         self.dev_tree.delete(*self.dev_tree.get_children())
         self.dev_check_vars.clear()
+        self._dev_all_items = []
         self.dev_count_var.set(f"设备数: {total}")
 
         # 分批插入UI，每批500条避免卡死
         batch_size = 500
         total_devs = len(devices)
         inserted = [0]
+        stats = [0, 0]
 
         def insert_batch():
             start = inserted[0]
@@ -1172,21 +1835,34 @@ class MainApplication:
             for dev in devices[start:end]:
                 device_id = dev.get("deviceId", "")
                 name = dev.get("name", "")
-                online = "ON" if dev.get("onLine") else "OFF"
+                raw_online = dev.get("onLine")
+                is_online = (raw_online is True) or (
+                    str(raw_online).strip().lower() in ("true", "1", "on", "online", "yes"))
+                online = "在线" if is_online else "离线"
+                tag = "dev_online" if is_online else "dev_offline"
+                stats[0 if is_online else 1] += 1
                 model = dev.get("model", dev.get("gbModel", ""))
                 mfr = dev.get("manufacturer", dev.get("gbManufacturer", ""))
                 var = tk.BooleanVar(value=False)
                 values = ("☐", device_id, name, online, model, mfr)
-                item = self.dev_tree.insert("", tk.END, values=values)
+                item = self.dev_tree.insert("", tk.END, values=values, tags=(tag,))
                 self.dev_check_vars[item] = var
+                self._dev_all_items.append(item)
             inserted[0] = end
             if inserted[0] < total_devs:
                 pct = int(inserted[0] / total_devs * 100)
                 self.set_statusbar(f"正在渲染设备列表 ({inserted[0]}/{total_devs} {pct}%)...")
                 self.root.after(10, insert_batch)
             else:
-                self.set_statusbar(f"查询成功 - 共 {total} 个国标设备")
+                self.dev_count_var.set(
+                    f"设备数: {total}（在线 {stats[0]} / 离线 {stats[1]}）")
+                self.set_statusbar(
+                    f"查询成功 - 共 {total} 个国标设备（在线 {stats[0]} / 离线 {stats[1]}）")
                 self.update_ui_state()
+                # 若当前有搜索关键字，刷新后重新应用过滤
+                kw_now = self.search_var.get().strip() if getattr(self, "search_var", None) else ""
+                if kw_now:
+                    self._filter_device_list(kw_now)
 
         insert_batch()
 
@@ -1252,7 +1928,7 @@ class MainApplication:
         threading.Thread(target=self._open_device_window,
                          args=(device_id, device_name), daemon=True).start()
 
-    def _open_device_window(self, device_id, device_name):
+    def _open_device_window(self, device_id, device_name, focus_gbid=None):
         """后台查询通道并在新窗口展示（并发分页+进度条）"""
         host = self.server_host.get().strip().rstrip('/')
         token = self.access_token
@@ -1309,9 +1985,9 @@ class MainApplication:
             return
         # 在新窗口中显示
         self.root.after(0, lambda: self._show_device_window(
-            device_id, device_name, channels))
+            device_id, device_name, channels, focus_gbid))
 
-    def _show_device_window(self, device_id, device_name, channels):
+    def _show_device_window(self, device_id, device_name, channels, focus_gbid=None):
         """创建新窗口展示设备通道列表（含编辑、导入导出）"""
         win = tk.Toplevel(self.root)
         win.title(f"通道列表 - {device_name} ({device_id})")
@@ -1338,6 +2014,8 @@ class MainApplication:
                    command=lambda: self._win_import(win, channels, device_id, device_name)).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_row, text="批量修改区域编码",
                    command=lambda: self._win_batch_region(win, tree, check_vars, item_to_ch)).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_row, text="批量改国标编码",
+                   command=lambda: self._win_batch_gb_code(win, tree, check_vars, item_to_ch)).pack(side=tk.LEFT, padx=5)
         ttk.Label(btn_row, text="双击单元格修改", foreground="gray",
                   font=("Microsoft YaHei", 9)).pack(side=tk.RIGHT)
 
@@ -1347,12 +2025,15 @@ class MainApplication:
         frame.grid_rowconfigure(0, weight=1)
         frame.grid_columnconfigure(0, weight=1)
 
-        columns = ("☐", "序号", "通道名称", "治理后名称", "国标编码", "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID")
+        columns = ("☐", "序号", "通道名称", "治理后名称", "国标编码", "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID", "状态")
         tree = ttk.Treeview(frame, columns=columns, show="headings", height=20)
-        col_widths = [30, 40, 200, 150, 140, 80, 100, 80, 80, 120, 80]
+        col_widths = [30, 40, 200, 150, 140, 80, 100, 80, 80, 120, 80, 55]
         for col, w in zip(columns, col_widths):
             tree.heading(col, text=col)
             tree.column(col, width=w, anchor=tk.CENTER, minwidth=w)
+        # 通道在线/离线状态颜色区分
+        tree.tag_configure("ch_online", background="#E8F5E9", foreground="#1B5E20")
+        tree.tag_configure("ch_offline", background="#FFEBEE", foreground="#B71C1C")
 
         # 表头 ☐ 点击 = 全选/取消全选
         def update_ch_header():
@@ -1384,6 +2065,7 @@ class MainApplication:
         check_vars = {}
         for i, ch in enumerate(channels, 1):
             var = tk.BooleanVar(value=False)
+            ch_online = str(ch.get("status", "")).strip().upper() == "ON"
             item = tree.insert("", tk.END, values=(
                 "☐", i,
                 ch.get("name", ""),
@@ -1395,9 +2077,22 @@ class MainApplication:
                 ch.get("gbLatitude", 0),
                 ch.get("gbManufacturer", ""),
                 ch.get("id", ""),
-            ))
+                "在线" if ch_online else "离线",
+            ), tags=("ch_online" if ch_online else "ch_offline",))
             item_to_ch[item] = ch
             check_vars[item] = var
+
+        # 若由搜索结果打开，定位并高亮匹配的通道
+        if focus_gbid:
+            for _it, _ch in item_to_ch.items():
+                if (str(_ch.get("gbDeviceId", "")) == str(focus_gbid)
+                        or str(_ch.get("id", "")) == str(focus_gbid)):
+                    tree.selection_set(_it)
+                    tree.focus(_it)
+                    tree.see(_it)
+                    tree.item(_it, tags=("hit",))
+                    tree.tag_configure("hit", background="#FFF176", foreground="#000000")
+                    break
 
         # 复选框点击
         def on_chk_click(event):
@@ -1505,11 +2200,7 @@ class MainApplication:
                     tree.set(it, col, new_val)
                     for k, v in upd.items():
                         ch[k] = v
-                    # 同步短名字段，确保后续比较一致
-                    if "gbName" in upd:
-                        ch["name"] = upd["gbName"]
-                    if "gbCivilCode" in upd:
-                        ch["civilCode"] = upd["gbCivilCode"]
+                    self._sync_after_update(ch, upd)
                     self.set_statusbar(f"修改成功: {fld}")
                 else:
                     msg = resp.json().get("msg", "修改失败")
@@ -1519,7 +2210,7 @@ class MainApplication:
 
         def on_dblclick(event):
             col = tree.identify_column(event.x)
-            if col in ("#1", "#2", "#6", "#11"):
+            if col in ("#1", "#2", "#6", "#11", "#12"):
                 return
             cancel_edit()
             it = tree.identify_row(event.y)
@@ -1567,13 +2258,14 @@ class MainApplication:
             ws.title = "通道列表"
             hdrs = ["设备名称", "设备ID", "国标编码", "通道名称", "治理后名称",
                     "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
-                    "设备型号", "设备归属", "地址", "密码"]
+                    "设备型号", "设备归属", "地址", "密码", "状态"]
             for c, h in enumerate(hdrs, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
                 cell.font = Font(color="FFFFFF", bold=True)
                 cell.alignment = Alignment(horizontal="center")
             for i, ch in enumerate(channels, 1):
+                is_online = str(ch.get("status", "")).strip().upper() == "ON"
                 row = [device_name, device_id,
                        ch.get("gbDeviceId", ""),
                        ch.get("name", ""),
@@ -1583,10 +2275,12 @@ class MainApplication:
                        ch.get("gbLongitude", 0), ch.get("gbLatitude", 0),
                        ch.get("gbManufacturer", ""), ch.get("id", ""),
                        ch.get("gbModel", ""), ch.get("gbOwner", ""),
-                       ch.get("gbAddress", ""), ch.get("gbPassword", "")]
+                       ch.get("gbAddress", ""), ch.get("gbPassword", ""),
+                       "在线" if is_online else "离线"]
                 for j, v in enumerate(row, 1):
                     ws.cell(row=i + 1, column=j, value=v)
-            for i, w in enumerate([18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10], 1):
+                apply_excel_row_status(ws, i + 1, len(row), is_online)
+            for i, w in enumerate([18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 8], 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(f)
             set_st(f"导出成功: {os.path.basename(f)}")
@@ -1699,7 +2393,7 @@ class MainApplication:
                 upd["gbDeviceId"] = gd
             if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
-            elif "gbName" in selected and nn and nn != ch.get("name", ""):
+            elif "name" in selected and nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
             if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
@@ -1736,6 +2430,7 @@ class MainApplication:
                 if resp.status_code == 200 and resp.json().get("code") == 0:
                     for k, v in upd.items():
                         ch[k] = v
+                    self._sync_after_update(ch, upd)
                     return True, ch, None
             except Exception:
                 pass
@@ -1793,7 +2488,7 @@ class MainApplication:
             ch = item_to_ch.get(it)
             if not ch:
                 return False, None, None
-            updates = {"gbCivilCode": new_region, "civilCode": new_region}
+            updates = {"gbCivilCode": new_region}
             try:
                 body = self.build_channel_body(ch, updates)
                 resp = requests.post(f"{host}/api/common/channel/update",
@@ -1811,7 +2506,7 @@ class MainApplication:
                 if ok:
                     success[0] += 1
                     if ch and it:
-                        ch["civilCode"] = new_region
+                        self._sync_after_update(ch, {"gbCivilCode": new_region})
                         self.root.after(0, lambda i=it: tree.set(i, "#7", new_region))
                 else:
                     fail[0] += 1
@@ -1892,6 +2587,7 @@ class MainApplication:
         # 填入新数据
         for i, ch in enumerate(new_channels, 1):
             var = tk.BooleanVar(value=False)
+            ch_online = str(ch.get("status", "")).strip().upper() == "ON"
             item = tree.insert("", tk.END, values=(
                 "☐", i,
                 ch.get("name", ""),
@@ -1903,7 +2599,8 @@ class MainApplication:
                 ch.get("gbLatitude", 0),
                 ch.get("gbManufacturer", ""),
                 ch.get("id", ""),
-            ))
+                "在线" if ch_online else "离线",
+            ), tags=("ch_online" if ch_online else "ch_offline",))
             item_to_ch[item] = ch
             check_vars[item] = var
         # 更新标题栏的通道数
@@ -1921,13 +2618,16 @@ class MainApplication:
         for item in tree.get_children():
             ch = item_to_ch.get(item)
             if ch:
-                tree.set(item, "#3", ch.get("gbName", ch.get("name", "")))
+                tree.set(item, "#3", ch.get("name", ""))
                 tree.set(item, "#4", ch.get("gbName", ""))
                 tree.set(item, "#5", ch.get("gbDeviceId", ""))
-                tree.set(item, "#7", ch.get("gbCivilCode", ch.get("civilCode", "")))
+                tree.set(item, "#7", ch.get("civilCode", ""))
                 tree.set(item, "#8", ch.get("gbLongitude", 0))
                 tree.set(item, "#9", ch.get("gbLatitude", 0))
                 tree.set(item, "#10", ch.get("gbManufacturer", ""))
+                ch_online = str(ch.get("status", "")).strip().upper() == "ON"
+                tree.set(item, "#12", "在线" if ch_online else "离线")
+                tree.item(item, tags=("ch_online" if ch_online else "ch_offline",))
 
     # ========== 通道查询 ==========
 
@@ -2082,7 +2782,7 @@ class MainApplication:
         done_count = [0]
 
         def do_update(ch):
-            updates = {"gbCivilCode": new_region, "civilCode": new_region}
+            updates = {"gbCivilCode": new_region}
             try:
                 body = self.build_channel_body(ch, updates)
                 resp = requests.post(f"{host}/api/common/channel/update", headers=headers, json=body, timeout=15)
@@ -2121,6 +2821,19 @@ class MainApplication:
         except (ValueError, TypeError):
             return default
 
+    @staticmethod
+    def _sync_after_update(ch, updates):
+        """更新成功后，把 gb 前缀字段回写到短字段，保证两套字段一致"""
+        if "gbName" in updates:
+            ch["name"] = updates["gbName"]
+            ch["gbName"] = updates["gbName"]
+        if "gbDeviceId" in updates:
+            ch["deviceId"] = updates["gbDeviceId"]
+            ch["gbDeviceId"] = updates["gbDeviceId"]
+        if "gbCivilCode" in updates:
+            ch["civilCode"] = updates["gbCivilCode"]
+            ch["gbCivilCode"] = updates["gbCivilCode"]
+
     def build_channel_body(self, channel, updates):
         """构建 body：gbId + 有值的已有字段 + 要更新的字段
         注意：设备通道查询返回短名称(id, deviceId, name, civilCode)，
@@ -2132,6 +2845,7 @@ class MainApplication:
         body = {"gbId": gb_id_val}
         # 字段映射：(body里的key, channel里的key, 默认值)
         field_map = [
+            # 修复: gbDeviceId(合并/编辑后的最新国标编码)优先，deviceId(短字段)仅兜底
             ("gbDeviceId", "deviceId", ""),
             ("gatewayDeviceId", "gatewayDeviceId", ""),
             ("gbManufacturer", "gbManufacturer", ""),
@@ -2178,7 +2892,8 @@ class MainApplication:
         ]
         for body_key, ch_key, dflt in field_map:
             # 兼容短名称(id/name)和gb前缀(gbId/gbName)
-            val = channel.get(ch_key) or channel.get(body_key) or dflt
+            # 修复: gb前缀字段(合并/编辑后的最新值)优先，短字段仅兜底，避免旧值覆盖国标编码
+            val = channel.get(body_key) or channel.get(ch_key) or dflt
             if val not in (None, "", 0, 0.0):
                 body[body_key] = val
         body.update(updates)
@@ -2202,6 +2917,7 @@ class MainApplication:
                     if dc:
                         for k, v in updates.items():
                             dc[k] = v
+                        self._sync_after_update(dc, updates)
                     self.root.after(0, lambda: self.set_statusbar("修改成功"))
                 else:
                     msg = resp_data.get("msg", f"code={resp_data.get('code')}")
@@ -2431,6 +3147,7 @@ class MainApplication:
                             ch.get("gbOwner", ""),
                             ch.get("gbAddress", ""),
                             ch.get("gbPassword", ""),
+                            "在线" if str(ch.get("status", "")).strip().upper() == "ON" else "离线",
                         ))
                 except Exception:
                     pass
@@ -2440,7 +3157,7 @@ class MainApplication:
             ws.title = "通道列表"
             headers_row = ["设备名称", "设备ID", "国标编码", "通道名称", "治理后名称",
                            "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
-                           "设备型号", "设备归属", "地址", "密码"]
+                           "设备型号", "设备归属", "地址", "密码", "状态"]
             for c, h in enumerate(headers_row, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
@@ -2449,7 +3166,9 @@ class MainApplication:
             for i, row_data in enumerate(all_rows, 1):
                 for j, v in enumerate(row_data, 1):
                     ws.cell(row=i + 1, column=j, value=v)
-            col_widths = [18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10]
+                apply_excel_row_status(ws, i + 1, len(row_data),
+                                       str(row_data[-1]) == "在线")
+            col_widths = [18, 24, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 8]
             for i, w in enumerate(col_widths, 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(file)
@@ -2552,7 +3271,7 @@ class MainApplication:
                 updates["gbDeviceId"] = new_gbDeviceId
             if "gbName" in selected and new_gbName and new_gbName != ch.get("gbName", ""):
                 updates["gbName"] = new_gbName
-            elif "gbName" in selected and new_name and new_name != ch.get("name", ""):
+            elif "name" in selected and new_name and new_name != ch.get("name", ""):
                 updates["gbName"] = new_name
             if "civilCode" in selected and new_civil and new_civil != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 updates["gbCivilCode"] = new_civil
@@ -2830,7 +3549,7 @@ class MainApplication:
                     upd["gbDeviceId"] = gd
                 if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                     upd["gbName"] = gnn
-                elif "gbName" in selected and nn and nn != ch.get("name", ""):
+                elif "name" in selected and nn and nn != ch.get("name", ""):
                     upd["gbName"] = nn
                 if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                     upd["gbCivilCode"] = nc
@@ -2867,6 +3586,7 @@ class MainApplication:
                     if resp.status_code == 200 and resp.json().get("code") == 0:
                         for k, v in upd.items():
                             ch[k] = v
+                        self._sync_after_update(ch, upd)
                         return True
                 except Exception:
                     pass
@@ -3045,21 +3765,24 @@ class MainApplication:
             ws.title = "通道列表"
             headers = ["序号", "设备ID", "国标编码", "名称", "治理后名称",
                        "通道类型", "区域编码", "经度", "纬度", "厂家", "数据库ID",
-                       "设备型号", "设备归属", "地址", "密码"]
+                       "设备型号", "设备归属", "地址", "密码", "状态"]
             for c, h in enumerate(headers, 1):
                 cell = ws.cell(row=1, column=c, value=h)
                 cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
                 cell.font = Font(color="FFFFFF", bold=True)
                 cell.alignment = Alignment(horizontal="center")
             for i, ch in enumerate(self.all_channels, 1):
+                is_online = str(ch.get("status", "")).strip().upper() == "ON"
                 row = [i, ch.get("deviceId", ""), ch.get("gbDeviceId", ""), ch.get("name", ""), ch.get("gbName", ""),
                        "子目录" if ch.get("channelType") else "设备通道",
                        ch.get("civilCode", ""), ch.get("gbLongitude", 0), ch.get("gbLatitude", 0), ch.get("gbManufacturer", ""), ch.get("id", ""),
                        ch.get("gbModel", ""), ch.get("gbOwner", ""),
-                       ch.get("gbAddress", ""), ch.get("gbPassword", "")]
+                       ch.get("gbAddress", ""), ch.get("gbPassword", ""),
+                       "在线" if is_online else "离线"]
                 for j, v in enumerate(row, 1):
                     ws.cell(row=i+1, column=j, value=v)
-            for i, w in enumerate([6, 22, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10], 1):
+                apply_excel_row_status(ws, i + 1, len(row), is_online)
+            for i, w in enumerate([6, 22, 10, 25, 20, 10, 15, 10, 10, 15, 10, 10, 12, 18, 10, 8], 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(file)
             self.set_statusbar(f"导出成功: {os.path.basename(file)}")
@@ -3157,7 +3880,7 @@ class MainApplication:
                 upd["gbDeviceId"] = gd
             if "gbName" in selected and gnn and gnn != ch.get("gbName", ""):
                 upd["gbName"] = gnn
-            elif "gbName" in selected and nn and nn != ch.get("name", ""):
+            elif "name" in selected and nn and nn != ch.get("name", ""):
                 upd["gbName"] = nn
             if "civilCode" in selected and nc and nc != ch.get("gbCivilCode", ch.get("civilCode", "")):
                 upd["gbCivilCode"] = nc
