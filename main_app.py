@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.5 - 重复国标编码筛选 + 批量分配编码（前17位+序号）
+v7.6 - 统一批量修改（名称/国标编码 + 坐标/行政区划）
 """
 
 import tkinter as tk
@@ -641,7 +641,7 @@ class MainApplication:
         btn.pack(fill=tk.X, padx=10, pady=(5, 0))
         ttk.Button(btn, text="导出Excel", command=self._dup_export).pack(side=tk.LEFT, padx=(0, 5))
         ttk.Button(btn, text="导入Excel(治理)", command=self._dup_import).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn, text="批量改编码(选中)", command=self._dup_batch_assign).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn, text="批量修改(选中)", command=self._dup_batch_modify).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn, text="刷新", command=self.show_duplicate_codes).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
         ttk.Label(btn, text="Ctrl/Shift 可多选；双击可打开所属设备通道",
@@ -935,6 +935,225 @@ class MainApplication:
                 chans.append(r["ch"])
         self._batch_assign_gb_codes(getattr(self, "dup_win", None), chans,
                                     on_done=self.show_duplicate_codes)
+
+    # ========== 批量修改（名称/编码 + 坐标/行政区划）==========
+
+    def _win_batch_modify(self, win, tree, check_vars, item_to_ch):
+        """设备通道窗口：对勾选的通道打开统一批量修改窗口"""
+        channels = [item_to_ch[it] for it, var in check_vars.items()
+                    if var.get() and it in item_to_ch]
+        self._open_batch_modify_dialog(
+            win, channels,
+            on_done=lambda: self._refresh_win_tree(tree, None, item_to_ch))
+
+    def _dup_batch_modify(self):
+        """重复编码窗口：对选中的行打开统一批量修改窗口"""
+        tree = getattr(self, "dup_tree", None)
+        if not tree:
+            return
+        chans = []
+        for it in tree.selection():
+            r = self._dup_item_map.get(it)
+            if r and r.get("ch"):
+                chans.append(r["ch"])
+        self._open_batch_modify_dialog(
+            getattr(self, "dup_win", None), chans,
+            on_done=self.show_duplicate_codes)
+
+    def _open_batch_modify_dialog(self, parent, channels, on_done=None):
+        """统一批量修改窗口：
+        ① 名称 / 国标编码：固定前缀 + 001~999 自动序号
+        ② 坐标 / 行政区划：统一值
+        留空的项不修改。
+        """
+        channels = [c for c in channels if isinstance(c, dict)]
+        if not channels:
+            messagebox.showwarning("提示", "请先勾选/选择要修改的通道", parent=parent)
+            return
+        if len(channels) > 999:
+            messagebox.showerror("错误",
+                f"一次最多处理 999 个通道（当前 {len(channels)} 个）", parent=parent)
+            return
+
+        win = tk.Toplevel(parent or self.root)
+        win.title("批量修改")
+        win.geometry("560x460")
+        win.resizable(False, False)
+        try:
+            win.transient(parent or self.root)
+        except Exception:
+            pass
+        win.grab_set()
+        win.focus_force()
+
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frm, text=f"已选择 {len(channels)} 个通道；只修改填写了内容的项，留空保持不变",
+                  font=("Microsoft YaHei", 9), foreground="gray").pack(anchor=tk.W, pady=(0, 8))
+
+        # 组1：名称 + 国标编码（前缀 + 序号）
+        g1 = ttk.LabelFrame(frm, text=" 名称 / 国标编码（固定前缀 + 001~999 自动序号） ", padding=8)
+        g1.pack(fill=tk.X, pady=(0, 8))
+        name_var = tk.StringVar()
+        code_var = tk.StringVar()
+        start_var = tk.StringVar(value="1")
+        ttk.Label(g1, text="名称前缀:").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(g1, textvariable=name_var, width=36).grid(row=0, column=1, columnspan=3, sticky="we", pady=3)
+        ttk.Label(g1, text="国标编码前17位:").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(g1, textvariable=code_var, width=24).grid(row=1, column=1, sticky="we", pady=3)
+        ttk.Label(g1, text="起始序号:").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(g1, textvariable=start_var, width=8).grid(row=2, column=1, sticky="w", pady=3)
+        ttk.Label(g1, text="例：名称前缀 abc → abc001、abc002 …；编码前17位同理",
+                  foreground="gray", font=("Microsoft YaHei", 8)).grid(
+                      row=3, column=0, columnspan=4, sticky="w")
+        g1.columnconfigure(1, weight=1)
+
+        # 组2：坐标 + 行政区划（统一值）
+        g2 = ttk.LabelFrame(frm, text=" 坐标 / 行政区划（统一值） ", padding=8)
+        g2.pack(fill=tk.X, pady=(0, 8))
+        lon_var = tk.StringVar()
+        lat_var = tk.StringVar()
+        civil_var = tk.StringVar()
+        ttk.Label(g2, text="经度:").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(g2, textvariable=lon_var, width=14).grid(row=0, column=1, sticky="w", pady=3)
+        ttk.Label(g2, text="纬度:").grid(row=0, column=2, sticky="w", pady=3, padx=(12, 0))
+        ttk.Entry(g2, textvariable=lat_var, width=14).grid(row=0, column=3, sticky="w", pady=3)
+        ttk.Label(g2, text="行政区划编码:").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(g2, textvariable=civil_var, width=14).grid(row=1, column=1, sticky="w", pady=3)
+        ttk.Label(g2, text="例：44132214", foreground="gray",
+                  font=("Microsoft YaHei", 8)).grid(row=2, column=0, columnspan=4, sticky="w")
+
+        def do_submit():
+            name_prefix = name_var.get().strip()
+            code_prefix = code_var.get().strip()
+            try:
+                start = int(start_var.get().strip() or "1")
+            except ValueError:
+                messagebox.showerror("错误", "起始序号必须是整数", parent=win)
+                return
+            if start < 1 or start > 999:
+                messagebox.showerror("错误", "起始序号必须在 1-999 之间", parent=win)
+                return
+            if code_prefix and (len(code_prefix) != 17 or not code_prefix.isdigit()):
+                messagebox.showerror("错误", "国标编码前 17 位必须是 17 个数字", parent=win)
+                return
+            n = len(channels)
+            if (name_prefix or code_prefix) and start + n - 1 > 999:
+                messagebox.showerror("错误",
+                    f"起始 {start} + {n} 个已超过 999，请调小起始序号", parent=win)
+                return
+            lon_s = lon_var.get().strip()
+            lat_s = lat_var.get().strip()
+            civil = civil_var.get().strip()
+            try:
+                lon_v = float(lon_s) if lon_s else None
+                lat_v = float(lat_s) if lat_s else None
+            except ValueError:
+                messagebox.showerror("错误", "经度/纬度必须是数字", parent=win)
+                return
+            if not (name_prefix or code_prefix or lon_v is not None
+                    or lat_v is not None or civil):
+                messagebox.showwarning("提示", "没有填写任何要修改的内容", parent=win)
+                return
+
+            plan = []
+            for i, ch in enumerate(channels):
+                seq = start + i
+                upd = {}
+                if name_prefix:
+                    nn = f"{name_prefix}{seq:03d}"
+                    upd["gbName"] = nn
+                    upd["name"] = nn
+                if code_prefix:
+                    upd["gbDeviceId"] = f"{code_prefix}{seq:03d}"
+                if lon_v is not None:
+                    upd["gbLongitude"] = lon_v
+                if lat_v is not None:
+                    upd["gbLatitude"] = lat_v
+                if civil:
+                    upd["gbCivilCode"] = civil
+                plan.append((ch, upd))
+
+            def preview(ch, upd):
+                parts = []
+                if "gbDeviceId" in upd:
+                    parts.append("编码=" + upd["gbDeviceId"])
+                if "gbName" in upd:
+                    parts.append("名称=" + upd["gbName"])
+                if "gbLongitude" in upd:
+                    parts.append(f"经度={upd['gbLongitude']}")
+                if "gbLatitude" in upd:
+                    parts.append(f"纬度={upd['gbLatitude']}")
+                if "gbCivilCode" in upd:
+                    parts.append("区划=" + upd["gbCivilCode"])
+                return " | ".join(parts)
+
+            lines = [preview(ch, upd) for ch, upd in plan[:5]]
+            more = f"\n... 共 {len(plan)} 条" if len(plan) > 5 else ""
+            if not messagebox.askyesno("确认",
+                    f"将修改 {len(plan)} 个通道：\n" + "\n".join(lines) + more
+                    + "\n\n是否提交？", parent=win):
+                return
+            win.destroy()
+            self.set_statusbar(f"正在批量修改 {len(plan)} 个通道...")
+            threading.Thread(target=self._batch_modify_worker,
+                             args=(plan, on_done), daemon=True).start()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(btns, text="提交", command=do_submit).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT)
+
+    def _batch_modify_worker(self, plan, on_done=None):
+        """执行统一批量修改（并发）"""
+        host = self.server_host.get().strip().rstrip('/')
+        headers = {"Accept": "*/*", "access-token": self.access_token,
+                   "Content-Type": "application/json"}
+        total = len(plan)
+        done = [0]
+        ok = [0]
+        fail = [0]
+        fail_list = []
+
+        def one(item):
+            ch, upd = item
+            try:
+                body = self.build_channel_body(ch, upd)
+                r = requests.post(f"{host}/api/common/channel/update",
+                                  headers=headers, json=body, timeout=15)
+                if r.status_code == 200 and r.json().get("code") == 0:
+                    for k, v in upd.items():
+                        ch[k] = v
+                    self._sync_after_update(ch, upd)
+                    return True
+            except Exception:
+                pass
+            return False
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futs = {ex.submit(one, it): it for it in plan}
+            for fut in as_completed(futs):
+                ch, upd = futs[fut]
+                if fut.result():
+                    ok[0] += 1
+                else:
+                    fail[0] += 1
+                    key = (ch.get("gbDeviceId") or ch.get("deviceId")
+                           or ch.get("gbId") or ch.get("id") or "")
+                    if len(fail_list) < 20:
+                        fail_list.append(str(key))
+                done[0] += 1
+                if done[0] % 10 == 0 or done[0] == total:
+                    self.root.after(0, lambda d=done[0], t=total:
+                        self.set_statusbar(f"批量修改中 {d}/{t}..."))
+        msg = f"成功 {ok[0]} 条，失败 {fail[0]} 条"
+        if fail_list:
+            msg += "\n\n失败通道（前20）:\n" + ", ".join(fail_list)
+        self.root.after(0, lambda m=msg: messagebox.showinfo("批量修改结果", m))
+        self.root.after(0, lambda: self.set_statusbar(
+            f"批量修改完成: 成功 {ok[0]}, 失败 {fail[0]}"))
+        if ok[0] > 0 and on_done:
+            self.root.after(300, on_done)
 
     # ========== 缓存文件读写 ==========
 
@@ -2012,10 +2231,8 @@ class MainApplication:
                    command=lambda: self._win_export(win, channels, device_name)).pack(side=tk.LEFT, padx=(0, 5))
         ttk.Button(btn_row, text="导入Excel",
                    command=lambda: self._win_import(win, channels, device_id, device_name)).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_row, text="批量修改区域编码",
-                   command=lambda: self._win_batch_region(win, tree, check_vars, item_to_ch)).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_row, text="批量改国标编码",
-                   command=lambda: self._win_batch_gb_code(win, tree, check_vars, item_to_ch)).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_row, text="批量修改(名称/编码/坐标/区划)",
+                   command=lambda: self._win_batch_modify(win, tree, check_vars, item_to_ch)).pack(side=tk.LEFT, padx=5)
         ttk.Label(btn_row, text="双击单元格修改", foreground="gray",
                   font=("Microsoft YaHei", 9)).pack(side=tk.RIGHT)
 
