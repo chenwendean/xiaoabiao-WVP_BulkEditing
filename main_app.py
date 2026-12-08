@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.6 - 统一批量修改（名称/国标编码 + 坐标/行政区划）
+v7.7 - 搜索结果支持导出（选中/全部）
 """
 
 import tkinter as tk
@@ -472,6 +472,7 @@ class MainApplication:
         top = ttk.Frame(win)
         top.pack(fill=tk.X, padx=10, pady=(8, 0))
         ttk.Label(top, text="通道搜索结果", font=("Microsoft YaHei", 11, "bold")).pack(side=tk.LEFT)
+        ttk.Button(top, text="导出Excel", command=self._export_search_results).pack(side=tk.RIGHT, padx=(8, 0))
         self.search_status_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.search_status_var,
                   foreground="gray").pack(side=tk.RIGHT)
@@ -508,6 +509,53 @@ class MainApplication:
                              daemon=True).start()
 
         tree.bind("<Double-1>", on_dbl)
+
+    def _export_search_results(self):
+        """导出搜索结果（有选中则导出选中，否则导出全部）"""
+        tree = getattr(self, "search_result_tree", None)
+        if not tree:
+            return
+        all_items = tree.get_children()
+        if not all_items:
+            messagebox.showwarning("提示", "当前没有搜索结果可导出")
+            return
+        if not HAS_OPENPYXL:
+            messagebox.showerror("缺少库", "请安装 openpyxl: pip install openpyxl")
+            return
+        sel = tree.selection()
+        items = sel if sel else all_items
+        f = filedialog.asksaveasfilename(
+            defaultextension=".xlsx",
+            filetypes=[("Excel", "*.xlsx")],
+            title="导出搜索结果",
+            initialfile="搜索结果.xlsx")
+        if not f:
+            return
+        try:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "搜索结果"
+            cols = tree["columns"]
+            for i, h in enumerate(cols, 1):
+                cell = ws.cell(row=1, column=i, value=h)
+                cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+                cell.font = Font(color="FFFFFF", bold=True)
+                cell.alignment = Alignment(horizontal="center")
+            for r, it in enumerate(items, 2):
+                vals = tree.item(it, "values")
+                for c, v in enumerate(vals, 1):
+                    ws.cell(row=r, column=c, value=v)
+            widths = [22, 22, 28, 22, 12, 16, 10]
+            for i, w in enumerate(widths[:len(cols)], 1):
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = w
+            wb.save(f)
+            scope = "选中" if sel else "全部"
+            if self.search_status_var:
+                self.search_status_var.set(f"已导出{scope} {len(items)} 条 → {os.path.basename(f)}")
+            self.set_statusbar(f"搜索结果已导出（{scope} {len(items)} 条）: {os.path.basename(f)}")
+            messagebox.showinfo("成功", f"已导出{scope} {len(items)} 条通道\n{f}")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
 
     def _close_search_results(self):
         if (self.search_result_win is not None
