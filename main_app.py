@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.7 - 搜索结果支持导出（选中/全部）
+v7.8 - 修复搜索后全选/导出勾选（只作用于搜索结果）
 """
 
 import tkinter as tk
@@ -367,6 +367,11 @@ class MainApplication:
             self.dev_count_var.set(f"匹配设备: {shown}")
         elif self.all_devices:
             self.dev_count_var.set(f"设备数: {len(self.all_devices)}")
+        # 过滤后表头勾选状态只反映当前可见项
+        try:
+            self._update_dev_header()
+        except Exception:
+            pass
 
     def _search_channels_worker(self, kw, seq):
         """后台调用 /api/common/channel/list 模糊搜索通道"""
@@ -1226,13 +1231,7 @@ class MainApplication:
 
     def generate_summary_table(self):
         """打开总表窗口（双Tab：缓存表 + 实时修改表）"""
-        selected_devices = []
-        if self.dev_check_vars:
-            for item, var in self.dev_check_vars.items():
-                if var.get():
-                    values = self.dev_tree.item(item, "values")
-                    if values:
-                        selected_devices.append((values[1], values[2]))
+        selected_devices = self._get_checked_devices()
 
         if self.summary_win is not None:
             try:
@@ -1419,14 +1418,14 @@ class MainApplication:
                 pass
 
     def _get_checked_devices(self):
-        """获取勾选的设备列表"""
+        """获取勾选的设备列表（只取当前可见/搜索结果）"""
         result = []
-        if self.dev_check_vars:
-            for item, var in self.dev_check_vars.items():
-                if var.get():
-                    values = self.dev_tree.item(item, "values")
-                    if values:
-                        result.append((values[1], values[2]))
+        for item in self.dev_tree.get_children():
+            var = self.dev_check_vars.get(item)
+            if var and var.get():
+                values = self.dev_tree.item(item, "values")
+                if values:
+                    result.append((values[1], values[2]))
         return result
 
     def _fill_tree_from_list(self, tree, data_list):
@@ -2134,11 +2133,14 @@ class MainApplication:
         insert_batch()
 
     def _update_dev_header(self):
-        """更新设备列表 ☐ 表头状态"""
-        if not self.dev_check_vars:
+        """更新设备列表 ☐ 表头状态（只统计当前可见/搜索结果）"""
+        visible = [it for it in self.dev_tree.get_children()
+                   if it in self.dev_check_vars]
+        if not visible:
+            self.dev_tree.heading("#1", text="☐")
             return
-        all_checked = all(var.get() for var in self.dev_check_vars.values())
-        any_checked = any(var.get() for var in self.dev_check_vars.values())
+        all_checked = all(self.dev_check_vars[it].get() for it in visible)
+        any_checked = any(self.dev_check_vars[it].get() for it in visible)
         if all_checked:
             self.dev_tree.heading("#1", text="☑")
         elif any_checked:
@@ -2147,14 +2149,16 @@ class MainApplication:
             self.dev_tree.heading("#1", text="☐")
 
     def toggle_dev_select_all(self):
-        """点击 ☐ 表头 = 全选/取消全选"""
-        if not self.dev_check_vars:
+        """点击 ☐ 表头 = 全选/取消全选（只作用于当前可见/搜索结果）"""
+        visible = [it for it in self.dev_tree.get_children()
+                   if it in self.dev_check_vars]
+        if not visible:
             return
-        # 如果全部已勾选则取消全选，否则全选
-        all_checked = all(var.get() for var in self.dev_check_vars.values())
+        # 当前可见项是否已全部勾选：是则取消，否则全选
+        all_checked = all(self.dev_check_vars[it].get() for it in visible)
         new_state = not all_checked
-        for item, var in self.dev_check_vars.items():
-            var.set(new_state)
+        for item in visible:
+            self.dev_check_vars[item].set(new_state)
             self.dev_tree.set(item, "#1", "☑" if new_state else "☐")
         self._update_dev_header()
 
@@ -3322,8 +3326,9 @@ class MainApplication:
         if not HAS_OPENPYXL:
             messagebox.showerror("缺少库", "请安装 openpyxl: pip install openpyxl")
             return
-        # 获取勾选的设备
-        checked_items = [it for it, var in self.dev_check_vars.items() if var.get()]
+        # 获取勾选的设备（只取当前可见/搜索结果）
+        checked_items = [it for it in self.dev_tree.get_children()
+                         if self.dev_check_vars.get(it) and self.dev_check_vars[it].get()]
         if not checked_items:
             messagebox.showwarning("提示", "请先在左侧设备列表中勾选要导出的设备（点击 ☐ 框）")
             return
