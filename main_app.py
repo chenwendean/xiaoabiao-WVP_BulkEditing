@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.11 - 第二层结果支持点列头勾选值筛选（Excel 式）
+v7.11.1 - 列头筛选值列表改为可滚动 Treeview（大数据量）
 """
 
 import tkinter as tk
@@ -583,7 +583,7 @@ class MainApplication:
 
         win = tk.Toplevel(self.root)
         win.title(f"筛选 - {col}")
-        win.geometry("380x540")
+        win.geometry("420x560")
         try:
             win.transient(self.search_result_win or self.root)
         except Exception:
@@ -595,54 +595,75 @@ class MainApplication:
         search_var = tk.StringVar()
         se = ttk.Entry(win, textvariable=search_var)
         se.pack(fill=tk.X, padx=10, pady=(2, 2))
-        ttk.Label(win, text="输入关键字过滤下方值（空格分隔=任一）",
+        ttk.Label(win, text="输入关键字过滤下方值（空格分隔=任一）；点 ☐ 勾选/取消",
                   foreground="gray", font=("Microsoft YaHei", 8)).pack(anchor="w", padx=10)
 
         btnrow = ttk.Frame(win)
         btnrow.pack(fill=tk.X, padx=10, pady=4)
+
         body = ttk.Frame(win)
         body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
-        canvas = tk.Canvas(body, highlightthickness=0)
-        vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=vsb.set)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
-        inner = ttk.Frame(canvas)
-        canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        vtree = ttk.Treeview(body, columns=("chk", "val", "cnt"),
+                             show="headings", height=18)
+        vtree.heading("chk", text="选")
+        vtree.heading("val", text="值")
+        vtree.heading("cnt", text="数量")
+        vtree.column("chk", width=40, anchor=tk.CENTER, minwidth=40, stretch=False)
+        vtree.column("val", width=260, anchor=tk.W, minwidth=120)
+        vtree.column("cnt", width=60, anchor=tk.CENTER, minwidth=50, stretch=False)
+        vsb = ttk.Scrollbar(body, orient=tk.VERTICAL, command=vtree.yview)
+        vtree.configure(yscrollcommand=vsb.set)
+        vtree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
 
-        var_map = {v: tk.BooleanVar(master=win, value=(v in selected)) for v in all_values}
-        MAX_RENDER = 600
+        checked = set(selected)
+        row_value = {}
 
         def render(*_):
-            for w in inner.winfo_children():
-                w.destroy()
+            for it in vtree.get_children():
+                vtree.delete(it)
+            row_value.clear()
             kws = [k.lower() for k in search_var.get().split() if k]
-            shown_vals = [v for v in all_values
-                          if not kws or any(k in v.lower() for k in kws)]
-            if not kws and len(shown_vals) > MAX_RENDER:
-                ttk.Label(inner, text=f"值较多（{len(all_values)} 个），请输入关键字缩小范围后再勾选",
-                          foreground="gray").pack(anchor="w", pady=4)
-                inner.update_idletasks()
-                canvas.configure(scrollregion=canvas.bbox("all"))
-                return
-            for v in shown_vals[:MAX_RENDER]:
+            for v in all_values:
+                if kws and not any(k in v.lower() for k in kws):
+                    continue
                 label = v if v != "" else "(空白)"
-                ttk.Checkbutton(inner, text=f"{label} ({counter[v]})",
-                                variable=var_map[v]).pack(anchor="w")
-            if len(shown_vals) > MAX_RENDER:
-                ttk.Label(inner, text=f"…仅显示前 {MAX_RENDER} 个，请细化关键字",
-                          foreground="gray").pack(anchor="w")
-            inner.update_idletasks()
-            canvas.configure(scrollregion=canvas.bbox("all"))
+                mark = "☑" if v in checked else "☐"
+                it = vtree.insert("", tk.END, values=(mark, label, counter[v]))
+                row_value[it] = v
+
+        def on_click(event):
+            if vtree.identify_column(event.x) != "#1":
+                return
+            it = vtree.identify_row(event.y)
+            v = row_value.get(it)
+            if v is None:
+                return
+            if v in checked:
+                checked.discard(v)
+                vtree.set(it, "chk", "☐")
+            else:
+                checked.add(v)
+                vtree.set(it, "chk", "☑")
+
+        vtree.bind("<Button-1>", on_click)
 
         def set_all(val):
-            for bv in var_map.values():
-                bv.set(val)
+            if val:
+                checked.update(all_values)
+            else:
+                checked.clear()
+            render()
 
         def invert():
-            for bv in var_map.values():
-                bv.set(not bv.get())
+            for v in all_values:
+                if v in checked:
+                    checked.discard(v)
+                else:
+                    checked.add(v)
+            render()
 
         ttk.Button(btnrow, text="全选", command=lambda: set_all(True)).pack(side=tk.LEFT)
         ttk.Button(btnrow, text="反选", command=invert).pack(side=tk.LEFT, padx=3)
@@ -652,7 +673,7 @@ class MainApplication:
         foot.pack(fill=tk.X, padx=10, pady=(0, 8))
 
         def on_ok():
-            chosen = {v for v, bv in var_map.items() if bv.get()}
+            chosen = set(checked)
             if len(chosen) == len(all_values):
                 self.search_col_filters.pop(col, None)
             else:
@@ -666,7 +687,22 @@ class MainApplication:
         ttk.Button(foot, text="确定", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(foot, text="取消", command=on_cancel).pack(side=tk.RIGHT)
 
-        search_var.trace_add("write", render)
+        # 关键字过滤（防抖）
+        timer = [None]
+        def schedule(*_):
+            if timer[0]:
+                try:
+                    win.after_cancel(timer[0])
+                except Exception:
+                    pass
+            timer[0] = win.after(250, render)
+        search_var.trace_add("write", schedule)
+
+        def on_wheel(e):
+            vtree.yview_scroll(int(-e.delta / 120), "units")
+            return "break"
+        vtree.bind("<MouseWheel>", on_wheel)
+
         render()
         se.focus_set()
 
