@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.9.1 - 修复搜索结果区域编码取值（兼容 civilCode/gbCivilCode）
+v7.9.2 - 修复搜索结果窗口不弹出（变量名残留）
 """
 
 import tkinter as tk
@@ -538,7 +538,7 @@ class MainApplication:
                 ch_mfr,
                 ch.get("gbId") or ch.get("id") or "",
             ))
-            self.search_result_map[item] = (dev_id, dev_name, gb_device_id)
+            self.search_result_map[item] = (dev_id, dev_name, ch_code)
         self.search_result_win.deiconify()
         self.search_result_win.lift()
         if self.search_status_var:
