@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.11.2 - 修复筛选面板“确定/取消”按钮被列表挤掉
+v7.12 - 搜通道名/编码：纯数字按国标编码模糊搜索
 """
 
 import tkinter as tk
@@ -226,7 +226,7 @@ class MainApplication:
                    command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="清除", width=6,
                    command=self._clear_search).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(search_row, text="搜通道名", width=9,
+        ttk.Button(search_row, text="搜通道名/编码", width=12,
                    command=self._search_channel_names).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="按设备名开通道", width=14,
                    command=self._open_channels_for_devices).pack(side=tk.RIGHT, padx=(4, 0))
@@ -468,10 +468,19 @@ class MainApplication:
         except Exception:
             rows_all = []
         kw_l = kw.lower()
-        rows = [r for r in rows_all
-                if kw_l in str(r.get("gbName") or "").lower()]
+        if kw.isdigit():
+            # 纯数字：按国标编码（gbDeviceId / deviceId）模糊搜索
+            rows = [r for r in rows_all
+                    if kw_l in str(r.get("gbDeviceId") or "").lower()
+                    or kw_l in str(r.get("deviceId") or "").lower()]
+            source, field = "国标编码", "gbDeviceId"
+        else:
+            # 非数字：按修改后名称(gbName)模糊搜索
+            rows = [r for r in rows_all
+                    if kw_l in str(r.get("gbName") or "").lower()]
+            source, field = "通道名", "gbName"
         self.root.after(0, lambda: self._show_search_results(
-            kw, rows, seq, source="通道名", gbname_only=True))
+            kw, rows, seq, source=source, match_field=field))
 
     def _device_of_channel(self, ch):
         """根据通道的 dataDeviceId 找到所属国标设备"""
@@ -487,13 +496,15 @@ class MainApplication:
                 return dev
         return None
 
-    def _search_local_cache(self, kw, gbname_only=False):
+    def _search_local_cache(self, kw, match_field=None):
         """服务端没搜到时，退回本地缓存的通道"""
         kw_l = kw.lower()
         out = []
         for row in getattr(self, "summary_cache", []) or []:
-            if gbname_only:
+            if match_field == "gbName":
                 hay = str(row.get("gbName") or "")
+            elif match_field == "gbDeviceId":
+                hay = " ".join(str(row.get(k) or "") for k in ("gbDeviceId", "device_id"))
             else:
                 hay = " ".join(str(row.get(k, "")) for k in (
                     "device_name", "device_id", "gbDeviceId", "name", "gbName", "civilCode"))
@@ -509,12 +520,12 @@ class MainApplication:
                 })
         return out
 
-    def _show_search_results(self, kw, rows, seq, source="", gbname_only=False):
+    def _show_search_results(self, kw, rows, seq, source="", match_field=None):
         if seq != self._search_seq:
             return  # 已有更新的搜索，丢弃过期结果
         from_cache = False
         if not rows:
-            rows = self._search_local_cache(kw, gbname_only)
+            rows = self._search_local_cache(kw, match_field)
             from_cache = bool(rows)
         if not rows:
             self._close_search_results()
