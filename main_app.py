@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.10.1 - 第二层结果改为按原始列筛选（去掉自动分类）
+v7.11 - 第二层结果支持点列头勾选值筛选（Excel 式）
 """
 
 import tkinter as tk
@@ -244,6 +244,7 @@ class MainApplication:
         self.search_result_tree = None
         self.search_status_var = None
         self.search_result_map = {}
+        self.search_col_filters = {}
 
         # 设备列表（带复选框 + 状态/型号/厂家）
         dev_tree_frame = ttk.Frame(left_frame)
@@ -528,6 +529,7 @@ class MainApplication:
         tree = self.search_result_tree
         tree.delete(*tree.get_children())
         self.search_result_map.clear()
+        self.search_col_filters = {}
         for ch in rows:
             dev = self._device_of_channel(ch)
             dev_name = dev.get("name", "") if dev else ""
@@ -552,50 +554,157 @@ class MainApplication:
             self.search_status_var.set(
                 f"匹配 {len(rows)} 条通道{suffix} · 双击查看该设备的完整通道列表")
         self.set_statusbar(f"搜索 {src}'{kw}': {len(rows)} 条通道匹配{suffix}")
-        # 应用当前筛选条件（列/关键词）
+        # 新结果默认无列筛选，刷新列头
         try:
-            self._apply_search_filter()
+            self._apply_column_filters()
         except Exception:
             pass
 
-    def _apply_search_filter(self):
-        """按「原始列 + 关键词」筛选第二层结果（Excel 式筛选，不做分类）"""
+    def _open_column_filter(self, col):
+        """打开某列的 Excel 式值筛选：勾选值 + 计数 + 关键字过滤"""
         tree = getattr(self, "search_result_tree", None)
         if not tree:
             return
-        colname = (self.search_filter_col.get()
-                   if getattr(self, "search_filter_col", None) else "全部列")
-        kw = (self.search_filter_kw.get()
-              if getattr(self, "search_filter_kw", None) else "").strip().lower()
         cols = list(tree["columns"])
-        idx = cols.index(colname) if colname in cols else -1
-        all_items = list(getattr(self, "search_result_map", {}).keys())
+        if col not in cols:
+            return
+        idx = cols.index(col)
+        items = list(getattr(self, "search_result_map", {}).keys())
+
+        from collections import Counter
+        counter = Counter()
+        for it in items:
+            vals = tree.item(it, "values")
+            v = str(vals[idx]) if idx < len(vals) else ""
+            counter[v] += 1
+        all_values = list(counter.keys())
+        cur = getattr(self, "search_col_filters", {}).get(col)
+        selected = set(cur) if cur is not None else set(all_values)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"筛选 - {col}")
+        win.geometry("380x540")
+        try:
+            win.transient(self.search_result_win or self.root)
+        except Exception:
+            pass
+        win.grab_set()
+
+        ttk.Label(win, text=f"{col}：共 {len(all_values)} 个不同值",
+                  font=("Microsoft YaHei", 9, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        search_var = tk.StringVar()
+        se = ttk.Entry(win, textvariable=search_var)
+        se.pack(fill=tk.X, padx=10, pady=(2, 2))
+        ttk.Label(win, text="输入关键字过滤下方值（空格分隔=任一）",
+                  foreground="gray", font=("Microsoft YaHei", 8)).pack(anchor="w", padx=10)
+
+        btnrow = ttk.Frame(win)
+        btnrow.pack(fill=tk.X, padx=10, pady=4)
+        body = ttk.Frame(win)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
+        canvas = tk.Canvas(body, highlightthickness=0)
+        vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        inner = ttk.Frame(canvas)
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        var_map = {v: tk.BooleanVar(master=win, value=(v in selected)) for v in all_values}
+        MAX_RENDER = 600
+
+        def render(*_):
+            for w in inner.winfo_children():
+                w.destroy()
+            kws = [k.lower() for k in search_var.get().split() if k]
+            shown_vals = [v for v in all_values
+                          if not kws or any(k in v.lower() for k in kws)]
+            if not kws and len(shown_vals) > MAX_RENDER:
+                ttk.Label(inner, text=f"值较多（{len(all_values)} 个），请输入关键字缩小范围后再勾选",
+                          foreground="gray").pack(anchor="w", pady=4)
+                inner.update_idletasks()
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                return
+            for v in shown_vals[:MAX_RENDER]:
+                label = v if v != "" else "(空白)"
+                ttk.Checkbutton(inner, text=f"{label} ({counter[v]})",
+                                variable=var_map[v]).pack(anchor="w")
+            if len(shown_vals) > MAX_RENDER:
+                ttk.Label(inner, text=f"…仅显示前 {MAX_RENDER} 个，请细化关键字",
+                          foreground="gray").pack(anchor="w")
+            inner.update_idletasks()
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def set_all(val):
+            for bv in var_map.values():
+                bv.set(val)
+
+        def invert():
+            for bv in var_map.values():
+                bv.set(not bv.get())
+
+        ttk.Button(btnrow, text="全选", command=lambda: set_all(True)).pack(side=tk.LEFT)
+        ttk.Button(btnrow, text="反选", command=invert).pack(side=tk.LEFT, padx=3)
+        ttk.Button(btnrow, text="清空", command=lambda: set_all(False)).pack(side=tk.LEFT)
+
+        foot = ttk.Frame(win)
+        foot.pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        def on_ok():
+            chosen = {v for v, bv in var_map.items() if bv.get()}
+            if len(chosen) == len(all_values):
+                self.search_col_filters.pop(col, None)
+            else:
+                self.search_col_filters[col] = chosen
+            win.destroy()
+            self._apply_column_filters()
+
+        def on_cancel():
+            win.destroy()
+
+        ttk.Button(foot, text="确定", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(foot, text="取消", command=on_cancel).pack(side=tk.RIGHT)
+
+        search_var.trace_add("write", render)
+        render()
+        se.focus_set()
+
+    def _apply_column_filters(self):
+        """按各列勾选的值筛选结果（多列 AND）"""
+        tree = getattr(self, "search_result_tree", None)
+        if not tree:
+            return
+        cols = list(tree["columns"])
+        items = list(getattr(self, "search_result_map", {}).keys())
+        filters = getattr(self, "search_col_filters", {})
         shown = 0
-        for it in all_items:
+        for it in items:
             if not tree.exists(it):
                 continue
             vals = tree.item(it, "values")
-            if not kw:
-                ok = True
-            elif idx >= 0:
-                ok = idx < len(vals) and kw in str(vals[idx]).lower()
-            else:
-                ok = any(kw in str(v).lower() for v in vals)
+            ok = True
+            for col, allowed in filters.items():
+                if col not in cols:
+                    continue
+                vi = cols.index(col)
+                v = str(vals[vi]) if vi < len(vals) else ""
+                if v not in allowed:
+                    ok = False
+                    break
             if ok:
                 tree.reattach(it, "", "end")
                 shown += 1
             else:
                 tree.detach(it)
+        for c in cols:
+            tree.heading(c, text=(c + " ▼") if c in filters else c)
         if self.search_status_var:
-            self.search_status_var.set(
-                f"显示 {shown}/{len(all_items)} 条 · 双击查看该设备通道")
+            self.search_status_var.set(f"显示 {shown}/{len(items)} 条 · 点击列头筛选")
 
-    def _reset_search_filter(self):
-        if getattr(self, "search_filter_col", None):
-            self.search_filter_col.set("全部列")
-        if getattr(self, "search_filter_kw", None):
-            self.search_filter_kw.set("")
-        self._apply_search_filter()
+    def _clear_column_filters(self):
+        self.search_col_filters = {}
+        self._apply_column_filters()
 
     def _create_search_result_window(self):
         win = tk.Toplevel(self.root)
@@ -616,22 +725,12 @@ class MainApplication:
         ttk.Label(top, textvariable=self.search_status_var,
                   foreground="gray").pack(side=tk.RIGHT)
 
-        # Excel 式筛选栏：选择原始列 + 关键词（不做自动分类）
+        # Excel 式：点击列头弹出值筛选（勾选）
         fbar = ttk.Frame(win)
         fbar.pack(fill=tk.X, padx=10, pady=(6, 0))
-        ttk.Label(fbar, text="筛选列:").pack(side=tk.LEFT)
-        self.search_filter_col = tk.StringVar(value="全部列")
-        ttk.Combobox(fbar, textvariable=self.search_filter_col, state="readonly", width=12,
-                     values=("全部列", "设备名称", "设备ID", "治理后名称",
-                             "国标编码", "区域编码", "厂家", "数据库ID")).pack(
-                         side=tk.LEFT, padx=(3, 8))
-        ttk.Label(fbar, text="关键词:").pack(side=tk.LEFT)
-        self.search_filter_kw = tk.StringVar()
-        kw_entry = ttk.Entry(fbar, textvariable=self.search_filter_kw, width=18)
-        kw_entry.pack(side=tk.LEFT, padx=(3, 6))
-        kw_entry.bind("<Return>", lambda e: self._apply_search_filter())
-        ttk.Button(fbar, text="应用", width=6, command=self._apply_search_filter).pack(side=tk.LEFT, padx=2)
-        ttk.Button(fbar, text="重置", width=6, command=self._reset_search_filter).pack(side=tk.LEFT)
+        ttk.Label(fbar, text="点击列头可筛选该列的值", foreground="gray",
+                  font=("Microsoft YaHei", 9)).pack(side=tk.LEFT)
+        ttk.Button(fbar, text="清除筛选", command=self._clear_column_filters).pack(side=tk.RIGHT)
 
         frame = ttk.Frame(win)
         frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
@@ -642,7 +741,7 @@ class MainApplication:
         widths = [150, 180, 220, 180, 100, 120, 80]
         tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
         for c, w in zip(columns, widths):
-            tree.heading(c, text=c)
+            tree.heading(c, text=c, command=lambda c=c: self._open_column_filter(c))
             tree.column(c, width=w, anchor=tk.CENTER, minwidth=w)
         vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=vsb.set)
