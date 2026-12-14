@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.8 - 修复搜索后全选/导出勾选（只作用于搜索结果）
+v7.9 - 搜索拆分为设备名过滤/按设备名开通道/搜通道名
 """
 
 import tkinter as tk
@@ -217,7 +217,7 @@ class MainApplication:
         self.dev_count_var = tk.StringVar(value="设备数: -")
         ttk.Label(dev_toolbar, textvariable=self.dev_count_var, foreground="gray").pack(side=tk.RIGHT, padx=5)
 
-        # 搜索栏（设备名称 / 设备ID / 通道国标编码 模糊搜索）
+        # 搜索栏：回车=按设备名过滤；按钮=按设备名开通道 / 搜通道名
         search_row = ttk.Frame(left_frame)
         search_row.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(search_row, text="🔍", font=("Microsoft YaHei", 11)).pack(side=tk.LEFT)
@@ -226,12 +226,17 @@ class MainApplication:
                    command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="清除", width=6,
                    command=self._clear_search).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(search_row, text="搜通道名", width=9,
+                   command=self._search_channel_names).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(search_row, text="按设备名开通道", width=14,
+                   command=self._open_channels_for_devices).pack(side=tk.RIGHT, padx=(4, 0))
         self.search_var = tk.StringVar()
         self.search_entry = ttk.Entry(search_row, textvariable=self.search_var,
                                       font=("Microsoft YaHei", 9))
         self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
-        self.search_entry.bind("<Return>", lambda e: self._run_search())
-        # 搜索状态（不占位，显示在状态栏）
+        # ① 回车：只按设备名过滤第一层设备列表
+        self.search_entry.bind("<Return>", lambda e: self._search_devices_only())
+        # 搜索状态
         self._search_timer = None
         self._search_seq = 0
         self._dev_all_items = []
@@ -239,7 +244,6 @@ class MainApplication:
         self.search_result_tree = None
         self.search_status_var = None
         self.search_result_map = {}
-        self.search_var.trace_add("write", self._on_search_changed)
 
         # 设备列表（带复选框 + 状态/型号/厂家）
         dev_tree_frame = ttk.Frame(left_frame)
@@ -317,34 +321,92 @@ class MainApplication:
         dlg = ImportColumnSelectDialog(self.root)
         return dlg.result
 
-    # ========== 全局模糊搜索（设备名称 / 设备ID / 通道国标编码）==========
-
-    def _on_search_changed(self, *args):
-        """输入变化：防抖 350ms 后触发搜索"""
-        if getattr(self, "_search_timer", None):
-            try:
-                self.root.after_cancel(self._search_timer)
-            except Exception:
-                pass
-        self._search_timer = self.root.after(350, self._run_search)
+    # ========== 搜索（①设备名过滤 ②按设备名开通道 ③搜通道名）==========
 
     def _clear_search(self):
         self.search_var.set("")
+        self._filter_device_list("")
+        self._close_search_results()
+        self.set_statusbar("已清除搜索")
 
-    def _run_search(self):
+    def _search_devices_only(self):
+        """① 第一层：回车按设备名模糊过滤设备列表"""
         kw = self.search_var.get().strip()
-        # 1) 设备列表本地模糊过滤：设备名称 / 设备ID
         self._filter_device_list(kw)
-        # 2) 通道搜索：国标编码(gbDeviceId) / 通道名称(gbName) 等，异步查服务端
+        if kw:
+            shown = len(self.dev_tree.get_children())
+            self.set_statusbar(f"设备名包含 “{kw}” 的共 {shown} 台")
+        else:
+            self.set_statusbar("已清除设备搜索")
+
+    def _search_channel_names(self):
+        """③ 按钮：模糊搜索所有通道名称，结果显示在第二层窗口"""
+        kw = self.search_var.get().strip()
+        if not kw:
+            messagebox.showwarning("提示", "请先输入要搜索的通道名称关键字")
+            return
         self._search_seq += 1
         seq = self._search_seq
-        if not kw:
-            self._close_search_results()
-            self.set_statusbar("已清除搜索")
-            return
-        self.set_statusbar(f"正在搜索: {kw} ...")
+        self.set_statusbar(f"正在搜索通道名称: {kw} ...")
         threading.Thread(target=self._search_channels_worker,
                          args=(kw, seq), daemon=True).start()
+
+    def _open_channels_for_devices(self):
+        """② 按钮：按设备名模糊匹配，打开这些设备下的全部通道（第二层聚合窗口）"""
+        kw = self.search_var.get().strip()
+        if not kw:
+            messagebox.showwarning("提示", "请先输入设备名称关键字")
+            return
+        if not self.all_devices:
+            messagebox.showwarning("提示", "请先刷新设备列表")
+            return
+        kw_l = kw.lower()
+        matched = [d for d in self.all_devices
+                   if kw_l in str(d.get("name") or "").lower()]
+        if not matched:
+            messagebox.showinfo("提示", f"没有设备名包含 “{kw}” 的设备")
+            return
+        if len(matched) > 30:
+            if not messagebox.askyesno("确认",
+                    f"匹配到 {len(matched)} 台设备，加载全部通道可能较慢，是否继续？"):
+                return
+        self.set_statusbar(f"正在加载 {len(matched)} 台设备的通道...")
+        threading.Thread(target=self._load_devices_channels_worker,
+                         args=(kw, matched), daemon=True).start()
+
+    def _load_devices_channels_worker(self, kw, matched):
+        """后台：并发加载匹配设备下的全部通道"""
+        rows = []
+        total = len(matched)
+        done = [0]
+
+        def fetch(dev):
+            try:
+                chans, _ = self._concurrent_channel_query(dev.get("deviceId", ""))
+            except Exception:
+                chans = []
+            return dev, chans
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, max(1, self.max_workers))) as ex:
+                for dev, chans in ex.map(fetch, matched):
+                    for ch in chans:
+                        ch["_device_id"] = dev.get("deviceId", "")
+                        ch["_device_name"] = dev.get("name", "")
+                        rows.append(ch)
+                    done[0] += 1
+                    self.root.after(0, lambda d=done[0], t=total:
+                        self.set_statusbar(f"加载设备通道 {d}/{t}..."))
+        except Exception as e:
+            self.root.after(0, lambda e=e: messagebox.showerror("失败", f"加载通道失败: {e}"))
+            return
+        if not rows:
+            self.root.after(0, lambda: messagebox.showinfo("提示", "匹配到的设备下没有通道"))
+            return
+        self._search_seq += 1
+        seq = self._search_seq
+        self.root.after(0, lambda: self._show_search_results(
+            kw, rows, seq, source="设备名"))
 
     def _filter_device_list(self, kw):
         """按关键字(设备名称/设备ID)过滤左侧设备列表；空关键字恢复全部"""
@@ -356,8 +418,8 @@ class MainApplication:
                 self.dev_tree.reattach(item, "", "end")
                 continue
             vals = self.dev_tree.item(item, "values")
-            match = any(kw_l in str(vals[i]).lower()
-                        for i in (1, 2) if i < len(vals))
+            # ① 第一层只按设备名称(第3列,索引2)模糊匹配
+            match = len(vals) > 2 and kw_l in str(vals[2]).lower()
             if match:
                 self.dev_tree.reattach(item, "", "end")
             else:
@@ -374,21 +436,37 @@ class MainApplication:
             pass
 
     def _search_channels_worker(self, kw, seq):
-        """后台调用 /api/common/channel/list 模糊搜索通道"""
+        """后台分页拉取 /api/common/channel/list，模糊搜索全部通道名称"""
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token}
+        url = f"{host}/api/common/channel/list"
         rows = []
         try:
-            resp = requests.get(f"{host}/api/common/channel/list", headers=headers,
-                                params={"page": 1, "count": 200, "query": kw},
-                                timeout=30)
-            if resp.status_code == 200:
-                d = resp.json()
-                if d.get("code") == 0:
-                    rows = (d.get("data") or {}).get("list", []) or []
+            first = requests.get(url, headers=headers,
+                                 params={"page": 1, "count": 1000, "query": kw},
+                                 timeout=30).json()
+            if first.get("code") == 0:
+                data = first.get("data", {}) or {}
+                rows = list(data.get("list", []) or [])
+                total = data.get("total", 0) or len(rows)
+                pages = (total + 999) // 1000
+                if pages > 1:
+                    def fetch(pg):
+                        try:
+                            d = requests.get(url, headers=headers,
+                                             params={"page": pg, "count": 1000, "query": kw},
+                                             timeout=30).json()
+                            if d.get("code") == 0:
+                                return (d.get("data", {}) or {}).get("list", []) or []
+                        except Exception:
+                            pass
+                        return []
+                    with ThreadPoolExecutor(max_workers=min(8, max(1, self.max_workers))) as ex:
+                        for lst in ex.map(fetch, range(2, pages + 1)):
+                            rows.extend(lst)
         except Exception:
             rows = []
-        self.root.after(0, lambda: self._show_search_results(kw, rows, seq))
+        self.root.after(0, lambda: self._show_search_results(kw, rows, seq, source="通道名"))
 
     def _device_of_channel(self, ch):
         """根据通道的 dataDeviceId 找到所属国标设备"""
@@ -423,7 +501,7 @@ class MainApplication:
                 })
         return out
 
-    def _show_search_results(self, kw, rows, seq):
+    def _show_search_results(self, kw, rows, seq, source=""):
         if seq != self._search_seq:
             return  # 已有更新的搜索，丢弃过期结果
         from_cache = False
@@ -437,8 +515,9 @@ class MainApplication:
         if self.search_result_win is None or not self.search_result_win.winfo_exists():
             self._create_search_result_window()
         suffix = "（本地缓存）" if from_cache else ""
+        src = f"{source} " if source else ""
         self.search_result_win.title(
-            f"搜索结果 - “{kw}”  (匹配 {len(rows)} 条通道{suffix})")
+            f"搜索结果 - {src}“{kw}”  (匹配 {len(rows)} 条通道{suffix})")
         tree = self.search_result_tree
         tree.delete(*tree.get_children())
         self.search_result_map.clear()
@@ -453,7 +532,7 @@ class MainApplication:
                 gb_device_id,
                 ch.get("gbCivilCode", ""),
                 ch.get("gbManufacturer", ""),
-                ch.get("gbId", ch.get("id", "")),
+                ch.get("gbId") or ch.get("id") or "",
             ))
             self.search_result_map[item] = (dev_id, dev_name, gb_device_id)
         self.search_result_win.deiconify()
@@ -461,7 +540,7 @@ class MainApplication:
         if self.search_status_var:
             self.search_status_var.set(
                 f"匹配 {len(rows)} 条通道{suffix} · 双击查看该设备的完整通道列表")
-        self.set_statusbar(f"搜索 '{kw}': {len(rows)} 条通道匹配{suffix}")
+        self.set_statusbar(f"搜索 {src}'{kw}': {len(rows)} 条通道匹配{suffix}")
 
     def _create_search_result_window(self):
         win = tk.Toplevel(self.root)
