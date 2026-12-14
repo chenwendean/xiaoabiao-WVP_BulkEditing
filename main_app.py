@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.9.2 - 修复搜索结果窗口不弹出（变量名残留）
+v7.9.3 - 搜通道名改为按修改后名称(gbName)过滤
 """
 
 import tkinter as tk
@@ -436,37 +436,41 @@ class MainApplication:
             pass
 
     def _search_channels_worker(self, kw, seq):
-        """后台分页拉取 /api/common/channel/list，模糊搜索全部通道名称"""
+        """后台拉取全部通道，按「修改后名称(gbName)」模糊过滤"""
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token}
         url = f"{host}/api/common/channel/list"
-        rows = []
+        rows_all = []
         try:
             first = requests.get(url, headers=headers,
-                                 params={"page": 1, "count": 1000, "query": kw},
+                                 params={"page": 1, "count": 1000, "query": ""},
                                  timeout=30).json()
             if first.get("code") == 0:
                 data = first.get("data", {}) or {}
-                rows = list(data.get("list", []) or [])
-                total = data.get("total", 0) or len(rows)
+                rows_all = list(data.get("list", []) or [])
+                total = data.get("total", 0) or len(rows_all)
                 pages = (total + 999) // 1000
                 if pages > 1:
                     def fetch(pg):
                         try:
                             d = requests.get(url, headers=headers,
-                                             params={"page": pg, "count": 1000, "query": kw},
+                                             params={"page": pg, "count": 1000, "query": ""},
                                              timeout=30).json()
                             if d.get("code") == 0:
                                 return (d.get("data", {}) or {}).get("list", []) or []
                         except Exception:
                             pass
                         return []
-                    with ThreadPoolExecutor(max_workers=min(8, max(1, self.max_workers))) as ex:
+                    with ThreadPoolExecutor(max_workers=min(4, max(1, self.max_workers))) as ex:
                         for lst in ex.map(fetch, range(2, pages + 1)):
-                            rows.extend(lst)
+                            rows_all.extend(lst)
         except Exception:
-            rows = []
-        self.root.after(0, lambda: self._show_search_results(kw, rows, seq, source="通道名"))
+            rows_all = []
+        kw_l = kw.lower()
+        rows = [r for r in rows_all
+                if kw_l in str(r.get("gbName") or "").lower()]
+        self.root.after(0, lambda: self._show_search_results(
+            kw, rows, seq, source="通道名", gbname_only=True))
 
     def _device_of_channel(self, ch):
         """根据通道的 dataDeviceId 找到所属国标设备"""
@@ -482,13 +486,16 @@ class MainApplication:
                 return dev
         return None
 
-    def _search_local_cache(self, kw):
-        """服务端没搜到时，退回本地缓存的通道（设备名称/设备ID/国标编码/通道名称模糊匹配）"""
+    def _search_local_cache(self, kw, gbname_only=False):
+        """服务端没搜到时，退回本地缓存的通道"""
         kw_l = kw.lower()
         out = []
         for row in getattr(self, "summary_cache", []) or []:
-            hay = " ".join(str(row.get(k, "")) for k in (
-                "device_name", "device_id", "gbDeviceId", "name", "gbName", "civilCode"))
+            if gbname_only:
+                hay = str(row.get("gbName") or "")
+            else:
+                hay = " ".join(str(row.get(k, "")) for k in (
+                    "device_name", "device_id", "gbDeviceId", "name", "gbName", "civilCode"))
             if kw_l in hay.lower():
                 out.append({
                     "gbId": row.get("id", ""),
@@ -501,12 +508,12 @@ class MainApplication:
                 })
         return out
 
-    def _show_search_results(self, kw, rows, seq, source=""):
+    def _show_search_results(self, kw, rows, seq, source="", gbname_only=False):
         if seq != self._search_seq:
             return  # 已有更新的搜索，丢弃过期结果
         from_cache = False
         if not rows:
-            rows = self._search_local_cache(kw)
+            rows = self._search_local_cache(kw, gbname_only)
             from_cache = bool(rows)
         if not rows:
             self._close_search_results()
