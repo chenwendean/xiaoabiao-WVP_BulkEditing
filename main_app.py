@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.10 - 第二层结果窗口新增分类筛选（AI告警/音频等）
+v7.10.1 - 第二层结果改为按原始列筛选（去掉自动分类）
 """
 
 import tkinter as tk
@@ -244,7 +244,6 @@ class MainApplication:
         self.search_result_tree = None
         self.search_status_var = None
         self.search_result_map = {}
-        self.search_row_map = {}
 
         # 设备列表（带复选框 + 状态/型号/厂家）
         dev_tree_frame = ttk.Frame(left_frame)
@@ -487,23 +486,6 @@ class MainApplication:
                 return dev
         return None
 
-    @staticmethod
-    def _channel_category(ch):
-        """给通道分类：视频 / AI告警 / 音频 / 报警输入 / 其他"""
-        name = f"{ch.get('gbName') or ''} {ch.get('name') or ''}"
-        low = name.lower()
-        code = str(ch.get("gbDeviceId") or ch.get("deviceId") or "")
-        t = code[10:13] if len(code) == 20 else ""
-        if t == "137" or "audioout" in low or "音频" in name:
-            return "音频"
-        if "AI" in name or "告警" in name or "智能" in name:
-            return "AI告警"
-        if t == "134" or "alarmin" in low or "报警输入" in name:
-            return "报警输入"
-        if t in ("131", "132") or "camera" in low or "ipc" in low:
-            return "视频"
-        return "其他"
-
     def _search_local_cache(self, kw, gbname_only=False):
         """服务端没搜到时，退回本地缓存的通道"""
         kw_l = kw.lower()
@@ -546,7 +528,6 @@ class MainApplication:
         tree = self.search_result_tree
         tree.delete(*tree.get_children())
         self.search_result_map.clear()
-        self.search_row_map = {}
         for ch in rows:
             dev = self._device_of_channel(ch)
             dev_name = dev.get("name", "") if dev else ""
@@ -556,7 +537,6 @@ class MainApplication:
             ch_name = ch.get("gbName") or ch.get("name") or ""
             ch_civil = ch.get("gbCivilCode") or ch.get("civilCode") or ""
             ch_mfr = ch.get("gbManufacturer") or ch.get("manufacturer") or ""
-            cat = self._channel_category(ch)
             item = tree.insert("", tk.END, values=(
                 dev_name, dev_id,
                 ch_name,
@@ -564,51 +544,55 @@ class MainApplication:
                 ch_civil,
                 ch_mfr,
                 ch.get("gbId") or ch.get("id") or "",
-                cat,
             ))
             self.search_result_map[item] = (dev_id, dev_name, ch_code)
-            self.search_row_map[item] = ch
         self.search_result_win.deiconify()
         self.search_result_win.lift()
         if self.search_status_var:
             self.search_status_var.set(
                 f"匹配 {len(rows)} 条通道{suffix} · 双击查看该设备的完整通道列表")
         self.set_statusbar(f"搜索 {src}'{kw}': {len(rows)} 条通道匹配{suffix}")
-        # 应用当前筛选条件（分类/关键词）
+        # 应用当前筛选条件（列/关键词）
         try:
             self._apply_search_filter()
         except Exception:
             pass
 
     def _apply_search_filter(self):
-        """按分类/关键词筛选第二层结果（Excel 式筛选）"""
+        """按「原始列 + 关键词」筛选第二层结果（Excel 式筛选，不做分类）"""
         tree = getattr(self, "search_result_tree", None)
-        rowmap = getattr(self, "search_row_map", None)
-        if not tree or rowmap is None:
+        if not tree:
             return
-        cat = self.search_filter_cat.get() if getattr(self, "search_filter_cat", None) else "全部"
-        kw = (self.search_filter_kw.get() if getattr(self, "search_filter_kw", None) else "").strip().lower()
+        colname = (self.search_filter_col.get()
+                   if getattr(self, "search_filter_col", None) else "全部列")
+        kw = (self.search_filter_kw.get()
+              if getattr(self, "search_filter_kw", None) else "").strip().lower()
+        cols = list(tree["columns"])
+        idx = cols.index(colname) if colname in cols else -1
+        all_items = list(getattr(self, "search_result_map", {}).keys())
         shown = 0
-        for it, ch in rowmap.items():
+        for it in all_items:
             if not tree.exists(it):
                 continue
-            ok = (cat == "全部") or (self._channel_category(ch) == cat)
-            if ok and kw:
-                hay = " ".join(str(ch.get(k) or "") for k in (
-                    "name", "gbName", "gbDeviceId", "deviceId", "gbCivilCode",
-                    "civilCode", "gbManufacturer", "manufacturer")).lower()
-                ok = kw in hay
+            vals = tree.item(it, "values")
+            if not kw:
+                ok = True
+            elif idx >= 0:
+                ok = idx < len(vals) and kw in str(vals[idx]).lower()
+            else:
+                ok = any(kw in str(v).lower() for v in vals)
             if ok:
                 tree.reattach(it, "", "end")
                 shown += 1
             else:
                 tree.detach(it)
         if self.search_status_var:
-            self.search_status_var.set(f"显示 {shown}/{len(rowmap)} 条 · 双击查看该设备通道")
+            self.search_status_var.set(
+                f"显示 {shown}/{len(all_items)} 条 · 双击查看该设备通道")
 
     def _reset_search_filter(self):
-        if getattr(self, "search_filter_cat", None):
-            self.search_filter_cat.set("全部")
+        if getattr(self, "search_filter_col", None):
+            self.search_filter_col.set("全部列")
         if getattr(self, "search_filter_kw", None):
             self.search_filter_kw.set("")
         self._apply_search_filter()
@@ -632,13 +616,14 @@ class MainApplication:
         ttk.Label(top, textvariable=self.search_status_var,
                   foreground="gray").pack(side=tk.RIGHT)
 
-        # Excel 式筛选栏：分类 + 关键词
+        # Excel 式筛选栏：选择原始列 + 关键词（不做自动分类）
         fbar = ttk.Frame(win)
         fbar.pack(fill=tk.X, padx=10, pady=(6, 0))
-        ttk.Label(fbar, text="筛选:").pack(side=tk.LEFT)
-        self.search_filter_cat = tk.StringVar(value="全部")
-        ttk.Combobox(fbar, textvariable=self.search_filter_cat, state="readonly", width=9,
-                     values=("全部", "视频", "AI告警", "音频", "报警输入", "其他")).pack(
+        ttk.Label(fbar, text="筛选列:").pack(side=tk.LEFT)
+        self.search_filter_col = tk.StringVar(value="全部列")
+        ttk.Combobox(fbar, textvariable=self.search_filter_col, state="readonly", width=12,
+                     values=("全部列", "设备名称", "设备ID", "治理后名称",
+                             "国标编码", "区域编码", "厂家", "数据库ID")).pack(
                          side=tk.LEFT, padx=(3, 8))
         ttk.Label(fbar, text="关键词:").pack(side=tk.LEFT)
         self.search_filter_kw = tk.StringVar()
@@ -653,8 +638,8 @@ class MainApplication:
         frame.grid_rowconfigure(0, weight=1)
         frame.grid_columnconfigure(0, weight=1)
         columns = ("设备名称", "设备ID", "治理后名称", "国标编码",
-                   "区域编码", "厂家", "数据库ID", "分类")
-        widths = [150, 180, 220, 180, 100, 120, 80, 60]
+                   "区域编码", "厂家", "数据库ID")
+        widths = [150, 180, 220, 180, 100, 120, 80]
         tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
         for c, w in zip(columns, widths):
             tree.heading(c, text=c)
@@ -716,7 +701,7 @@ class MainApplication:
                 vals = tree.item(it, "values")
                 for c, v in enumerate(vals, 1):
                     ws.cell(row=r, column=c, value=v)
-            widths = [20, 20, 26, 20, 12, 14, 10, 8]
+            widths = [20, 20, 26, 20, 12, 14, 10]
             for i, w in enumerate(widths[:len(cols)], 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
             wb.save(f)
