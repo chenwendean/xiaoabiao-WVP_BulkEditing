@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.11.1 - 列头筛选值列表改为可滚动 Treeview（大数据量）
+v7.11.2 - 修复筛选面板“确定/取消”按钮被列表挤掉
 """
 
 import tkinter as tk
@@ -601,6 +601,10 @@ class MainApplication:
         btnrow = ttk.Frame(win)
         btnrow.pack(fill=tk.X, padx=10, pady=4)
 
+        # 底部按钮先固定在底部，保证“确定/取消”始终可见
+        foot = ttk.Frame(win)
+        foot.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 8))
+
         body = ttk.Frame(win)
         body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
         body.grid_rowconfigure(0, weight=1)
@@ -668,9 +672,6 @@ class MainApplication:
         ttk.Button(btnrow, text="全选", command=lambda: set_all(True)).pack(side=tk.LEFT)
         ttk.Button(btnrow, text="反选", command=invert).pack(side=tk.LEFT, padx=3)
         ttk.Button(btnrow, text="清空", command=lambda: set_all(False)).pack(side=tk.LEFT)
-
-        foot = ttk.Frame(win)
-        foot.pack(fill=tk.X, padx=10, pady=(0, 8))
 
         def on_ok():
             chosen = set(checked)
