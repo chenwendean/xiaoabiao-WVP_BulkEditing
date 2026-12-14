@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.9 - 搜索拆分为设备名过滤/按设备名开通道/搜通道名
+v7.9.1 - 修复搜索结果区域编码取值（兼容 civilCode/gbCivilCode）
 """
 
 import tkinter as tk
@@ -525,13 +525,17 @@ class MainApplication:
             dev = self._device_of_channel(ch)
             dev_name = dev.get("name", "") if dev else ""
             dev_id = dev.get("deviceId", "") if dev else ""
-            gb_device_id = ch.get("gbDeviceId", "") or dev_id or ""
+            # 兼容两种数据源：全局通道(gb前缀) / 设备通道(短字段)
+            ch_code = ch.get("gbDeviceId") or ch.get("deviceId") or dev_id or ""
+            ch_name = ch.get("gbName") or ch.get("name") or ""
+            ch_civil = ch.get("gbCivilCode") or ch.get("civilCode") or ""
+            ch_mfr = ch.get("gbManufacturer") or ch.get("manufacturer") or ""
             item = tree.insert("", tk.END, values=(
                 dev_name, dev_id,
-                ch.get("gbName", ""),
-                gb_device_id,
-                ch.get("gbCivilCode", ""),
-                ch.get("gbManufacturer", ""),
+                ch_name,
+                ch_code,
+                ch_civil,
+                ch_mfr,
                 ch.get("gbId") or ch.get("id") or "",
             ))
             self.search_result_map[item] = (dev_id, dev_name, gb_device_id)

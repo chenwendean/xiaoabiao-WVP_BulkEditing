@@ -1,5 +1,11 @@
 # 更新日志
 
+## v7.9.1 — 修复搜索结果区域编码
+
+### 🐛 问题修复
+- 搜索结果窗口的「区域编码」改为兼容两种数据源：`gbCivilCode`（全局通道）或 `civilCode`（设备通道）
+- 同时修正「治理后名称/国标编码/厂家」在设备通道来源下的取值（gbName/name、gbDeviceId/deviceId、gbManufacturer/manufacturer）
+
 ## v7.9 — 搜索功能拆分
 
 ### ✨ 调整
