@@ -1,0 +1,179 @@
+{
+  "title": "WVP 通道管理工具 · 架构速查",
+  "hint": "描述问题按：层名（层id / 入口）：现象。点「复制标准说法」或现象标签即可复制规范描述。",
+  "groups": [
+    {
+      "name": "启动与窗口",
+      "layers": [
+        {
+          "id": "main_entry",
+          "name": "程序入口",
+          "entry": "main.main",
+          "what": "创建 LoginWindow → 登录回调里销毁登录控件并在同一 root 启动 MainApplication",
+          "refs": ["main.py:13"],
+          "symptoms": ["登录成功后主窗口没出现", "程序启动报错", "窗口标题"]
+        },
+        {
+          "id": "LoginWindow",
+          "name": "登录窗口",
+          "entry": "login_window.LoginWindow",
+          "what": "服务器地址/用户名/密码输入、记住密码(.login_config.json)、md5 登录换 token、测试回调",
+          "refs": ["login_window.py:28", "login_window.py:51", "login_window.py:150", "login_window.py:198"],
+          "symptoms": ["登录失败提示不对", "记住密码不生效", "登录卡住/超时"]
+        },
+        {
+          "id": "MainApplication",
+          "name": "主界面",
+          "entry": "main_app.MainApplication.build_ui",
+          "what": "Tkinter 主窗口：左侧设备列表 + 顶栏工具栏 + 底部状态栏；样式 setup_styles；状态栏 set_statusbar",
+          "refs": ["main_app.py:186"],
+          "symptoms": ["按钮位置/文字", "窗口缩放布局", "状态栏不刷新"]
+        },
+        {
+          "id": "ProgressDialog",
+          "name": "进度弹窗",
+          "entry": "progress_dialog.ProgressDialog",
+          "what": "查询/导入/导出/批量操作时的实时进度条与取消按钮",
+          "refs": ["progress_dialog.py:11", "progress_dialog.py:56", "progress_dialog.py:77"],
+          "symptoms": ["进度条不更新", "取消按钮无效", "弹窗关不掉"]
+        }
+      ]
+    },
+    {
+      "name": "设备与通道查询",
+      "layers": [
+        {
+          "id": "device_query",
+          "name": "设备列表查询",
+          "entry": "MainApplication.do_query_devices",
+          "what": "登录后自动分页查询全部国标设备并填充左侧设备树；成功/失败回调",
+          "refs": ["main_app.py:2299", "main_app.py:2384", "main_app.py:2481"],
+          "symptoms": ["设备列表为空", "设备数量不对", "设备勾选/复选异常"]
+        },
+        {
+          "id": "channel_query",
+          "name": "通道查询与并发",
+          "entry": "MainApplication._open_device_window",
+          "what": "双击设备打开通道弹窗；按页并发拉通道（_concurrent_channel_query，线程数 1-32）；首次用缓存兜底",
+          "refs": ["main_app.py:2500", "main_app.py:2224", "main_app.py:378", "main_app.py:3201"],
+          "symptoms": ["通道列表缺数据", "并发数不生效", "加载慢/超时", "缓存不更新"]
+        },
+        {
+          "id": "summary",
+          "name": "汇总表与缓存",
+          "entry": "MainApplication.generate_summary_table",
+          "what": "设备/通道汇总；summary_cache.json 缓存读写；实时查询（live query）；汇总表高亮",
+          "refs": ["main_app.py:1530", "main_app.py:1511", "main_app.py:1573", "main_app.py:1753", "main_app.py:1762"],
+          "symptoms": ["汇总数字不对", "缓存过期/不刷新", "实时查询结果不显示"]
+        },
+        {
+          "id": "common_channels",
+          "name": "全局通道合并",
+          "entry": "MainApplication.show_duplicate_codes",
+          "what": "调全局通道 API 补充厂家/经纬度等，并对重复国标编码做检查",
+          "refs": ["main_app.py:870", "main_app.py:878", "main_app.py:920"],
+          "symptoms": ["重复编码检测漏报", "合并后字段缺失", "重复窗口打不开"]
+        }
+      ]
+    },
+    {
+      "name": "搜索与筛选",
+      "layers": [
+        {
+          "id": "device_filter",
+          "name": "设备名过滤",
+          "entry": "MainApplication._search_devices_only",
+          "what": "输入框回车只按设备名称模糊过滤第一层设备列表；搜索栏「反选」开关开启时显示设备名不含关键字的设备；清空/过滤辅助函数",
+          "refs": ["main_app.py:337", "main_app.py:347", "main_app.py:437"],
+          "symptoms": ["回车过滤没反应", "清空搜索不恢复", "设备名匹配不准", "反选开关不起作用"]
+        },
+        {
+          "id": "invert_search",
+          "name": "反选搜索",
+          "entry": "MainApplication._on_invert_toggle",
+          "what": "搜索栏「反选」开关：开启后三种搜索（设备名过滤/按设备名开通道/通道名编码搜索）均返回不含关键字的结果；切换时按上次搜索方式重跑",
+          "refs": ["main_app.py:337", "main_app.py:347", "main_app.py:359", "main_app.py:437", "main_app.py:466"],
+          "symptoms": ["反选搜索没反应", "反选后结果仍包含关键字", "反选开关状态不对"]
+        },
+        {
+          "id": "channel_search",
+          "name": "通道名/编码搜索",
+          "entry": "MainApplication._search_channel_names",
+          "what": "全平台通道搜索：纯数字按国标编码（gbDeviceId/deviceId）模糊搜，非数字按治理后名称 gbName 模糊搜；拉全量后客户端过滤 + 本地缓存兜底；支持反选（排除关键字）；第二层结果窗口展示",
+          "refs": ["main_app.py:359", "main_app.py:466", "main_app.py:527", "main_app.py:552"],
+          "symptoms": ["搜不到通道", "数字/文字搜索模式串了", "反选搜索不生效", "第二层窗口不弹出", "结果重复"]
+        },
+        {
+          "id": "column_filter",
+          "name": "列头勾选筛选",
+          "entry": "MainApplication._open_column_filter",
+          "what": "第二层窗口点列头弹出值筛选面板（Treeview 勾选/值/数量 + 滚动 + 关键字过滤），多列 AND；确定/取消固定底部",
+          "refs": ["main_app.py:605", "main_app.py:752", "main_app.py:784"],
+          "symptoms": ["筛选面板确定/取消按钮看不到", "筛选值列表滚不动", "列筛选不生效/串列"]
+        }
+      ]
+    },
+    {
+      "name": "编辑与批量操作",
+      "layers": [
+        {
+          "id": "inline_edit",
+          "name": "单格编辑",
+          "entry": "MainApplication.save_edit",
+          "what": "通道表格双击编辑名称/区域等；失焦/回车保存；构造 PATCH body 并调更新接口、同步缓存",
+          "refs": ["main_app.py:3571"],
+          "symptoms": ["双击改不了", "改了没保存", "更新后列表不同步", "请求体字段不对"]
+        },
+        {
+          "id": "batch_region",
+          "name": "批量改行政区域",
+          "entry": "MainApplication.batch_modify_region",
+          "what": "勾选通道后批量改行政区域编码（_batch_update_region 并发提交）",
+          "refs": ["main_app.py:3359", "main_app.py:3376"],
+          "symptoms": ["批量改区域部分失败", "勾选通道数量不对", "区域编码没变"]
+        },
+        {
+          "id": "batch_modify",
+          "name": "批量修改对话框",
+          "entry": "MainApplication._open_batch_modify_dialog",
+          "what": "批量改通道名/区域/经纬度/厂家等；后台线程 _batch_modify_worker 逐条提交",
+          "refs": ["main_app.py:1345", "main_app.py:1489"],
+          "symptoms": ["对话框选项不对", "批量修改部分失败", "前后缀/替换规则不对"]
+        },
+        {
+          "id": "gb_code_assign",
+          "name": "重复编码批量赋国标码",
+          "entry": "MainApplication._batch_assign_gb_codes",
+          "what": "重复编码处理：批量分配/修正国标编码（_batch_assign_gb_worker）",
+          "refs": ["main_app.py:1212", "main_app.py:1255"],
+          "symptoms": ["新编码不对/冲突", "批量赋码部分失败", "窗口打不开"]
+        }
+      ]
+    },
+    {
+      "name": "Excel 导入导出",
+      "layers": [
+        {
+          "id": "excel_export",
+          "name": "Excel 导出",
+          "entry": "MainApplication.export_selected_devices",
+          "what": "导出所选设备通道 / 搜索结果 / 当前设备通道为 Excel（openpyxl）；文件名自动用设备名；模板下载",
+          "refs": ["main_app.py:3650", "main_app.py:847", "main_app.py:4347", "main_app.py:3694"],
+          "symptoms": ["导出列不对/缺列", "文件名不对", "导出卡住"]
+        },
+        {
+          "id": "excel_import",
+          "name": "Excel 导入",
+          "entry": "MainApplication.import_excel",
+          "what": "从 Excel 批量导入改名称/区域/经纬度/厂家；列选择对话框 ImportColumnSelectDialog；行状态标记与校验；按文件夹批量导入；批量 Excel 更新",
+          "refs": ["main_app.py:4393", "main_app.py:3784", "main_app.py:3840", "main_app.py:4007", "main_app.py:57"],
+          "symptoms": ["导入列映射不对", "行状态/错误提示不对", "导入部分失败", "按文件夹导入漏文件"]
+        }
+      ]
+    }
+  ],
+  "deprecated": [
+    { "term": "v7.10 自动分类列（AI告警/音频）", "note": "已回退，现为 Excel 式原始列筛选" },
+    { "term": "服务端 query 通道名匹配", "note": "v7.9.3 起改为客户端按 gbName / 国标编码过滤" }
+  ]
+}

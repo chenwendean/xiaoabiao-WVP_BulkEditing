@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.13 - 搜索结果支持反选（第一层设备列表）
+v7.13.1 - 搜索支持反选（反向/排除关键字）
 """
 
 import tkinter as tk
@@ -226,8 +226,9 @@ class MainApplication:
                    command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="清除", width=6,
                    command=self._clear_search).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(search_row, text="反选", width=6,
-                   command=self._invert_dev_selection).pack(side=tk.RIGHT, padx=(4, 0))
+        self.search_invert_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(search_row, text="反选", variable=self.search_invert_var,
+                        command=self._on_invert_toggle).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="搜通道名/编码", width=12,
                    command=self._search_channel_names).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="按设备名开通道", width=14,
@@ -241,6 +242,7 @@ class MainApplication:
         # 搜索状态
         self._search_timer = None
         self._search_seq = 0
+        self._last_search_action = None
         self._dev_all_items = []
         self.search_result_win = None
         self.search_result_tree = None
@@ -332,30 +334,46 @@ class MainApplication:
         self._close_search_results()
         self.set_statusbar("已清除搜索")
 
+    def _on_invert_toggle(self):
+        """反选搜索开关：切换后如有关键字则按上次搜索方式重跑"""
+        on = bool(self.search_invert_var.get())
+        self.set_statusbar("反选搜索：" + ("开启（显示不含关键字的）" if on else "关闭"))
+        if self.search_var.get().strip() and getattr(self, "_last_search_action", None):
+            try:
+                self._last_search_action()
+            except Exception:
+                pass
+
     def _search_devices_only(self):
-        """① 第一层：回车按设备名模糊过滤设备列表"""
+        """① 第一层：回车按设备名模糊过滤设备列表（反选=排除关键字）"""
+        self._last_search_action = self._search_devices_only
         kw = self.search_var.get().strip()
         self._filter_device_list(kw)
         if kw:
             shown = len(self.dev_tree.get_children())
-            self.set_statusbar(f"设备名包含 “{kw}” 的共 {shown} 台")
+            verb = "不含" if self.search_invert_var.get() else "包含"
+            self.set_statusbar(f"设备名{verb} “{kw}” 的共 {shown} 台")
         else:
             self.set_statusbar("已清除设备搜索")
 
     def _search_channel_names(self):
-        """③ 按钮：模糊搜索所有通道名称，结果显示在第二层窗口"""
+        """③ 按钮：搜索通道名称/编码（纯数字=编码）；反选=排除关键字"""
+        self._last_search_action = self._search_channel_names
         kw = self.search_var.get().strip()
         if not kw:
-            messagebox.showwarning("提示", "请先输入要搜索的通道名称关键字")
+            messagebox.showwarning("提示", "请先输入要搜索的通道名称/编码关键字")
             return
+        invert = bool(self.search_invert_var.get())
         self._search_seq += 1
         seq = self._search_seq
-        self.set_statusbar(f"正在搜索通道名称: {kw} ...")
+        mode = "反选" if invert else "搜索"
+        self.set_statusbar(f"正在{mode}: {kw} ...")
         threading.Thread(target=self._search_channels_worker,
-                         args=(kw, seq), daemon=True).start()
+                         args=(kw, seq, invert), daemon=True).start()
 
     def _open_channels_for_devices(self):
-        """② 按钮：按设备名模糊匹配，打开这些设备下的全部通道（第二层聚合窗口）"""
+        """② 按钮：按设备名模糊匹配，打开这些设备下的全部通道（反选=排除关键字）"""
+        self._last_search_action = self._open_channels_for_devices
         kw = self.search_var.get().strip()
         if not kw:
             messagebox.showwarning("提示", "请先输入设备名称关键字")
@@ -363,11 +381,16 @@ class MainApplication:
         if not self.all_devices:
             messagebox.showwarning("提示", "请先刷新设备列表")
             return
+        invert = bool(self.search_invert_var.get())
         kw_l = kw.lower()
-        matched = [d for d in self.all_devices
-                   if kw_l in str(d.get("name") or "").lower()]
+        matched = []
+        for d in self.all_devices:
+            hit = kw_l in str(d.get("name") or "").lower()
+            if ((not hit) if invert else hit):
+                matched.append(d)
         if not matched:
-            messagebox.showinfo("提示", f"没有设备名包含 “{kw}” 的设备")
+            messagebox.showinfo("提示",
+                f"没有设备名{'不含' if invert else '包含'} “{kw}” 的设备")
             return
         if len(matched) > 30:
             if not messagebox.askyesno("确认",
@@ -375,9 +398,9 @@ class MainApplication:
                 return
         self.set_statusbar(f"正在加载 {len(matched)} 台设备的通道...")
         threading.Thread(target=self._load_devices_channels_worker,
-                         args=(kw, matched), daemon=True).start()
+                         args=(kw, matched, invert), daemon=True).start()
 
-    def _load_devices_channels_worker(self, kw, matched):
+    def _load_devices_channels_worker(self, kw, matched, invert=False):
         """后台：并发加载匹配设备下的全部通道"""
         rows = []
         total = len(matched)
@@ -409,11 +432,12 @@ class MainApplication:
         self._search_seq += 1
         seq = self._search_seq
         self.root.after(0, lambda: self._show_search_results(
-            kw, rows, seq, source="设备名"))
+            kw, rows, seq, source="设备名", invert=invert))
 
     def _filter_device_list(self, kw):
-        """按关键字(设备名称/设备ID)过滤左侧设备列表；空关键字恢复全部"""
+        """第一层：按设备名称模糊过滤（反选=排除关键字）；空关键字恢复全部"""
         kw_l = kw.lower()
+        invert = bool(getattr(self, "search_invert_var", None) and self.search_invert_var.get())
         for item in getattr(self, "_dev_all_items", []):
             if not self.dev_tree.exists(item):
                 continue
@@ -422,14 +446,15 @@ class MainApplication:
                 continue
             vals = self.dev_tree.item(item, "values")
             # ① 第一层只按设备名称(第3列,索引2)模糊匹配
-            match = len(vals) > 2 and kw_l in str(vals[2]).lower()
+            hit = len(vals) > 2 and kw_l in str(vals[2]).lower()
+            match = (not hit) if invert else hit
             if match:
                 self.dev_tree.reattach(item, "", "end")
             else:
                 self.dev_tree.detach(item)
         if kw_l:
             shown = len(self.dev_tree.get_children())
-            self.dev_count_var.set(f"匹配设备: {shown}")
+            self.dev_count_var.set(f"{'反选匹配' if invert else '匹配'}设备: {shown}")
         elif self.all_devices:
             self.dev_count_var.set(f"设备数: {len(self.all_devices)}")
         # 过滤后表头勾选状态只反映当前可见项
@@ -438,8 +463,8 @@ class MainApplication:
         except Exception:
             pass
 
-    def _search_channels_worker(self, kw, seq):
-        """后台拉取全部通道，按「修改后名称(gbName)」模糊过滤"""
+    def _search_channels_worker(self, kw, seq, invert=False):
+        """后台拉取全部通道，按通道名/国标编码模糊过滤（invert=反选排除）"""
         host = self.server_host.get().strip().rstrip('/')
         headers = {"Accept": "*/*", "access-token": self.access_token}
         url = f"{host}/api/common/channel/list"
@@ -472,17 +497,18 @@ class MainApplication:
         kw_l = kw.lower()
         if kw.isdigit():
             # 纯数字：按国标编码（gbDeviceId / deviceId）模糊搜索
-            rows = [r for r in rows_all
-                    if kw_l in str(r.get("gbDeviceId") or "").lower()
-                    or kw_l in str(r.get("deviceId") or "").lower()]
+            def hit(r):
+                return (kw_l in str(r.get("gbDeviceId") or "").lower()
+                        or kw_l in str(r.get("deviceId") or "").lower())
             source, field = "国标编码", "gbDeviceId"
         else:
             # 非数字：按修改后名称(gbName)模糊搜索
-            rows = [r for r in rows_all
-                    if kw_l in str(r.get("gbName") or "").lower()]
+            def hit(r):
+                return kw_l in str(r.get("gbName") or "").lower()
             source, field = "通道名", "gbName"
+        rows = [r for r in rows_all if ((not hit(r)) if invert else hit(r))]
         self.root.after(0, lambda: self._show_search_results(
-            kw, rows, seq, source=source, match_field=field))
+            kw, rows, seq, source=source, match_field=field, invert=invert))
 
     def _device_of_channel(self, ch):
         """根据通道的 dataDeviceId 找到所属国标设备"""
@@ -498,8 +524,8 @@ class MainApplication:
                 return dev
         return None
 
-    def _search_local_cache(self, kw, match_field=None):
-        """服务端没搜到时，退回本地缓存的通道"""
+    def _search_local_cache(self, kw, match_field=None, invert=False):
+        """服务端没搜到时，退回本地缓存的通道（invert=反选排除）"""
         kw_l = kw.lower()
         out = []
         for row in getattr(self, "summary_cache", []) or []:
@@ -510,7 +536,8 @@ class MainApplication:
             else:
                 hay = " ".join(str(row.get(k, "")) for k in (
                     "device_name", "device_id", "gbDeviceId", "name", "gbName", "civilCode"))
-            if kw_l in hay.lower():
+            hit = kw_l in hay.lower()
+            if ((not hit) if invert else hit):
                 out.append({
                     "gbId": row.get("id", ""),
                     "gbDeviceId": row.get("gbDeviceId", "") or row.get("device_id", ""),
@@ -522,12 +549,12 @@ class MainApplication:
                 })
         return out
 
-    def _show_search_results(self, kw, rows, seq, source="", match_field=None):
+    def _show_search_results(self, kw, rows, seq, source="", match_field=None, invert=False):
         if seq != self._search_seq:
             return  # 已有更新的搜索，丢弃过期结果
         from_cache = False
         if not rows:
-            rows = self._search_local_cache(kw, match_field)
+            rows = self._search_local_cache(kw, match_field, invert)
             from_cache = bool(rows)
         if not rows:
             self._close_search_results()
@@ -536,6 +563,8 @@ class MainApplication:
         if self.search_result_win is None or not self.search_result_win.winfo_exists():
             self._create_search_result_window()
         suffix = "（本地缓存）" if from_cache else ""
+        if invert:
+            suffix += "（反选）"
         src = f"{source} " if source else ""
         self.search_result_win.title(
             f"搜索结果 - {src}“{kw}”  (匹配 {len(rows)} 条通道{suffix})")
@@ -2461,19 +2490,6 @@ class MainApplication:
             self.dev_check_vars[item].set(new_state)
             self.dev_tree.set(item, "#1", "☑" if new_state else "☐")
         self._update_dev_header()
-
-    def _invert_dev_selection(self):
-        """反选：对当前可见（搜索结果）设备逐个取反勾选状态"""
-        visible = [it for it in self.dev_tree.get_children()
-                   if it in self.dev_check_vars]
-        if not visible:
-            return
-        for item in visible:
-            var = self.dev_check_vars[item]
-            var.set(not var.get())
-            self.dev_tree.set(item, "#1", "☑" if var.get() else "☐")
-        self._update_dev_header()
-        self.set_statusbar(f"已反选当前可见的 {len(visible)} 台设备")
 
     def on_dev_checkbox_click(self, event):
         """设备列表复选框点击（仅处理数据行的点击，表头点击由 toggle_dev_select_all 处理）"""
