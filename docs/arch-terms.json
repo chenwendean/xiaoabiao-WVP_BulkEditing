@@ -157,17 +157,17 @@
           "id": "excel_export",
           "name": "Excel 导出",
           "entry": "MainApplication.export_selected_devices",
-          "what": "导出所选设备通道 / 搜索结果 / 当前设备通道为 Excel（openpyxl）；文件名自动用设备名；模板下载",
-          "refs": ["main_app.py:3650", "main_app.py:847", "main_app.py:4347", "main_app.py:3694"],
+          "what": "导出所选设备通道（15列）/ 搜索结果（7列）/ 当前设备通道为 Excel（openpyxl）；文件名自动用设备名；模板下载",
+          "refs": ["main_app.py:3667", "main_app.py:883", "main_app.py:4412", "main_app.py:3711"],
           "symptoms": ["导出列不对/缺列", "文件名不对", "导出卡住"]
         },
         {
           "id": "excel_import",
           "name": "Excel 导入",
           "entry": "MainApplication.import_excel",
-          "what": "从 Excel 批量导入改名称/区域/经纬度/厂家；列选择对话框 ImportColumnSelectDialog；行状态标记与校验；按文件夹批量导入；批量 Excel 更新",
-          "refs": ["main_app.py:4393", "main_app.py:3784", "main_app.py:3840", "main_app.py:4007", "main_app.py:57"],
-          "symptoms": ["导入列映射不对", "行状态/错误提示不对", "导入部分失败", "按文件夹导入漏文件"]
+          "what": "从 Excel 批量导入改名称/区域/经纬度/厂家；按表头映射列（_parse_channel_excel_header / _read_channel_excel），兼容设备导出15列与搜索结果导出7列；列选择对话框 ImportColumnSelectDialog；行状态标记与校验；按文件夹批量导入；批量 Excel 更新",
+          "refs": ["main_app.py:4458", "main_app.py:3802", "main_app.py:3832", "main_app.py:3879", "main_app.py:4015", "main_app.py:57"],
+          "symptoms": ["导入列映射不对", "搜索结果Excel导入无数据/错列", "行状态/错误提示不对", "导入部分失败", "按文件夹导入漏文件", "导入缺少数据库ID提示"]
         }
       ]
     }

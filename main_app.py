@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.13.4 - 列头筛选面板“全选”只选中过滤后的可见值
+v7.14 - 导入通道Excel 按表头兼容搜索结果导出格式
 """
 
 import tkinter as tk
@@ -2930,30 +2930,11 @@ class MainApplication:
             except Exception as e:
                 messagebox.showerror("读取失败", str(e), parent=win)
                 return
-            excel_data = {}
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                if not row or len(row) < 11:
-                    continue
-                did = row[10]
-                if not did:
-                    continue
-                try:
-                    did = int(did)
-                except:
-                    continue
-                excel_data[did] = {
-                    "name": str(row[3] or "").strip(),
-                    "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(),
-                    "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
-                    "civilCode": str(row[6] or "").strip(),
-                    "gbLongitude": str(row[7] or "").strip(),
-                    "gbLatitude": str(row[8] or "").strip(),
-                    "gbManufacturer": str(row[9] or "").strip(),
-                    "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
-                    "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
-                    "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
-                    "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip(),
-                }
+            excel_data = self._read_channel_excel(ws)
+            if excel_data is None:
+                messagebox.showerror("格式错误",
+                    "Excel 缺少「数据库ID」列，请使用工具导出的通道Excel或搜索结果Excel", parent=win)
+                return
             if not excel_data:
                 messagebox.showwarning("无数据", "Excel无有效数据", parent=win)
                 return
@@ -3817,8 +3798,86 @@ class MainApplication:
             self.root.after(0, lambda e=e: messagebox.showerror("导出失败", str(e)))
 
     # ---------- 导入（从"导出勾选通道"生成的Excel）----------
+    @staticmethod
+    def _parse_channel_excel_header(header):
+        """把 Excel 表头映射成 字段→列索引，兼容设备导出(15列)与搜索结果导出(7列)"""
+        aliases = {
+            "id": ("数据库ID", "数据库 ID", "数据库id"),
+            "name": ("通道名称", "名称"),
+            "gbName": ("治理后名称", "通道国标名称"),
+            "gbDeviceId": ("国标编码", "设备国标编号"),
+            "civilCode": ("区域编码", "行政区域"),
+            "gbLongitude": ("经度",),
+            "gbLatitude": ("纬度",),
+            "gbManufacturer": ("厂家",),
+            "gbModel": ("设备型号", "型号"),
+            "gbOwner": ("设备归属", "归属"),
+            "gbAddress": ("地址",),
+            "gbPassword": ("密码",),
+        }
+        col = {}
+        for idx, h in enumerate(header or []):
+            h = str(h).strip() if h is not None else ""
+            if not h:
+                continue
+            for field, names in aliases.items():
+                if field in col:
+                    continue
+                if h in names:
+                    col[field] = idx
+                    break
+        return col
+
+    @staticmethod
+    def _read_channel_excel(ws):
+        """按表头读取通道Excel，返回 {数据库ID: {字段: 字符串值}}。
+        兼容：
+        - 设备通道导出（15列：… 国标编码/通道名称/治理后名称/…/数据库ID）
+        - 搜索结果导出（7列：设备名称/设备ID/治理后名称/国标编码/区域编码/厂家/数据库ID）
+        无法识别表头（缺数据库ID列）时返回 None。
+        """
+        header = [c.value for c in ws[1]] if ws.max_row >= 1 else []
+        col = MainApplication._parse_channel_excel_header(header)
+        if "id" not in col:
+            return None
+
+        def gv(row, field):
+            i = col.get(field)
+            if i is None or i >= len(row) or row[i] is None:
+                return ""
+            return str(row[i]).strip()
+
+        data = {}
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not row:
+                continue
+            i_id = col["id"]
+            if i_id >= len(row):
+                continue
+            raw = row[i_id]
+            if raw in (None, ""):
+                continue
+            try:
+                did = int(float(str(raw).strip()))
+            except (ValueError, TypeError):
+                continue
+            data[did] = {
+                "name": gv(row, "name"),
+                "gbDeviceId": gv(row, "gbDeviceId"),
+                "gbName": gv(row, "gbName"),
+                "civilCode": gv(row, "civilCode"),
+                "gbLongitude": gv(row, "gbLongitude"),
+                "gbLatitude": gv(row, "gbLatitude"),
+                "gbManufacturer": gv(row, "gbManufacturer"),
+                "gbModel": gv(row, "gbModel"),
+                "gbOwner": gv(row, "gbOwner"),
+                "gbAddress": gv(row, "gbAddress"),
+                "gbPassword": gv(row, "gbPassword"),
+            }
+        return data
+
     def import_device_excel(self):
-        """导入修改后的通道Excel（支持多设备）"""
+        """导入修改后的通道Excel（支持多设备；兼容搜索结果导出格式）"""
         if not self.access_token:
             messagebox.showwarning("警告", "请先登录")
             return
@@ -3835,31 +3894,18 @@ class MainApplication:
         except Exception as e:
             messagebox.showerror("读取失败", str(e))
             return
-        # 读取每一行
-        updates_by_id = {}  # db_id → {field: new_value}
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            if not row or len(row) < 11:
-                continue
-            db_id = row[10]  # 数据库ID
-            if not db_id:
-                continue
-            try:
-                db_id = int(db_id)
-            except (ValueError, TypeError):
-                continue
-            new_name = str(row[3] or "").strip()
-            new_gbName = str(row[4] if len(row) > 4 else "" or "").strip()
-            new_gbDeviceId = str(row[2] if len(row) > 2 else "" or "").strip()
-            new_civil = str(row[6] or "").strip()
-            new_lon = str(row[7] or "").strip()
-            new_lat = str(row[8] or "").strip()
-            new_mfr = str(row[9] or "").strip()
-            new_model = str(row[11] if len(row) > 11 else "" or "").strip()
-            new_owner = str(row[12] if len(row) > 12 else "" or "").strip()
-            new_addr = str(row[13] if len(row) > 13 else "" or "").strip()
-            new_pwd = str(row[14] if len(row) > 14 else "" or "").strip()
-            updates_by_id[db_id] = (new_name, new_gbName, new_gbDeviceId, new_civil, new_lon, new_lat, new_mfr,
-                                     new_model, new_owner, new_addr, new_pwd)
+        # 按表头读取（兼容设备导出15列 / 搜索结果导出7列）
+        data = self._read_channel_excel(ws)
+        if data is None:
+            messagebox.showerror("格式错误",
+                "Excel 缺少「数据库ID」列，请使用工具导出的通道Excel或搜索结果Excel")
+            return
+        updates_by_id = {}
+        for did, d in data.items():
+            updates_by_id[did] = (
+                d["name"], d["gbName"], d["gbDeviceId"], d["civilCode"],
+                d["gbLongitude"], d["gbLatitude"], d["gbManufacturer"],
+                d["gbModel"], d["gbOwner"], d["gbAddress"], d["gbPassword"])
         if not updates_by_id:
             messagebox.showwarning("无数据", "Excel中未找到有效数据")
             return
@@ -4110,31 +4156,14 @@ class MainApplication:
                 total_fail += 1
                 continue
 
-            # 4. 解析 Excel → 按数据库ID索引
-            excel_data = {}
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                if not row or len(row) < 11:
-                    continue
-                db_id = row[10]
-                if not db_id:
-                    continue
-                try:
-                    db_id = int(db_id)
-                except (ValueError, TypeError):
-                    continue
-                excel_data[db_id] = {
-                    "name": str(row[3] or "").strip(),
-                    "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(),
-                    "gbName": str(row[4] if len(row) > 4 else "" or "").strip(),
-                    "civilCode": str(row[6] or "").strip(),
-                    "gbLongitude": str(row[7] or "").strip(),
-                    "gbLatitude": str(row[8] or "").strip(),
-                    "gbManufacturer": str(row[9] or "").strip(),
-                    "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
-                    "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
-                    "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
-                    "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip(),
-                }
+            # 4. 解析 Excel → 按数据库ID索引（按表头，兼容搜索结果导出）
+            excel_data = self._read_channel_excel(ws)
+            if excel_data is None:
+                self.root.after(0, lambda d=dev_name, f=fpath:
+                    messagebox.showerror("格式错误",
+                        f"设备 [{d}] 的 Excel 缺少「数据库ID」列:\n{os.path.basename(f)}"))
+                total_fail += 1
+                continue
 
             if not excel_data:
                 self.root.after(0, lambda d=dev_name:
@@ -4445,22 +4474,11 @@ class MainApplication:
         except Exception as e:
             messagebox.showerror("读取失败", str(e))
             return
-        excel = {}
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            if len(row) < 11:
-                continue
-            did = row[10]
-            if not did:
-                continue
-            try:
-                did = int(did)
-            except:
-                continue
-            excel[did] = {"name": str(row[3] or "").strip(), "gbDeviceId": str(row[2] if len(row) > 2 else "" or "").strip(), "gbName": str(row[4] if len(row) > 4 else "" or "").strip(), "civilCode": str(row[6] or "").strip(), "gbLongitude": str(row[7] or "").strip(), "gbLatitude": str(row[8] or "").strip(), "gbManufacturer": str(row[9] or "").strip(),
-                       "gbModel": str(row[11] if len(row) > 11 else "" or "").strip(),
-                       "gbOwner": str(row[12] if len(row) > 12 else "" or "").strip(),
-                       "gbAddress": str(row[13] if len(row) > 13 else "" or "").strip(),
-                       "gbPassword": str(row[14] if len(row) > 14 else "" or "").strip()}
+        excel = self._read_channel_excel(ws)
+        if excel is None:
+            messagebox.showerror("格式错误",
+                "Excel 缺少「数据库ID」列，请使用工具导出的通道Excel或搜索结果Excel")
+            return
         if not excel:
             messagebox.showwarning("无数据", "Excel无有效数据")
             return
