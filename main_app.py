@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.12 - 搜通道名/编码：纯数字按国标编码模糊搜索
+v7.13 - 搜索结果支持反选（第一层设备列表）
 """
 
 import tkinter as tk
@@ -226,6 +226,8 @@ class MainApplication:
                    command=self.show_duplicate_codes).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="清除", width=6,
                    command=self._clear_search).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(search_row, text="反选", width=6,
+                   command=self._invert_dev_selection).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="搜通道名/编码", width=12,
                    command=self._search_channel_names).pack(side=tk.RIGHT, padx=(4, 0))
         ttk.Button(search_row, text="按设备名开通道", width=14,
@@ -2459,6 +2461,19 @@ class MainApplication:
             self.dev_check_vars[item].set(new_state)
             self.dev_tree.set(item, "#1", "☑" if new_state else "☐")
         self._update_dev_header()
+
+    def _invert_dev_selection(self):
+        """反选：对当前可见（搜索结果）设备逐个取反勾选状态"""
+        visible = [it for it in self.dev_tree.get_children()
+                   if it in self.dev_check_vars]
+        if not visible:
+            return
+        for item in visible:
+            var = self.dev_check_vars[item]
+            var.set(not var.get())
+            self.dev_tree.set(item, "#1", "☑" if var.get() else "☐")
+        self._update_dev_header()
+        self.set_statusbar(f"已反选当前可见的 {len(visible)} 台设备")
 
     def on_dev_checkbox_click(self, event):
         """设备列表复选框点击（仅处理数据行的点击，表头点击由 toggle_dev_select_all 处理）"""
