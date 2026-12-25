@@ -107,9 +107,9 @@
           "id": "column_filter",
           "name": "列头勾选筛选",
           "entry": "MainApplication._open_column_filter",
-          "what": "第二层窗口点列头弹出值筛选面板（Treeview 勾选/值/数量 + 滚动 + 关键字过滤），多列 AND；确定/取消固定底部",
-          "refs": ["main_app.py:605", "main_app.py:752", "main_app.py:784"],
-          "symptoms": ["筛选面板确定/取消按钮看不到", "筛选值列表滚不动", "列筛选不生效/串列"]
+          "what": "第二层窗口点列头弹出值筛选面板（Treeview 勾选/值/数量 + 滚动 + 关键字过滤），多列 AND；确定/取消在顶部按钮行、弹窗限制屏幕内、显示已选数量",
+          "refs": ["main_app.py:605", "main_app.py:770", "main_app.py:802"],
+          "symptoms": ["筛选面板确定/取消按钮看不到", "筛选值列表滚不动", "列筛选不生效/串列", "勾选数量不更新"]
         }
       ]
     },

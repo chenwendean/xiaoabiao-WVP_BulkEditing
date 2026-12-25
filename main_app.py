@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.13.1 - 搜索支持反选（反向/排除关键字）
+v7.13.2 - 列头筛选面板：确定/取消移到顶部+屏幕内定位
 """
 
 import tkinter as tk
@@ -630,6 +630,20 @@ class MainApplication:
             win.transient(self.search_result_win or self.root)
         except Exception:
             pass
+        # 居中于结果窗口并限制在屏幕内，避免底部被挤出屏幕
+        try:
+            par = self.search_result_win or self.root
+            win.update_idletasks()
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            w = 420
+            h = min(560, max(320, sh - 80))
+            px = par.winfo_rootx() + max(0, (par.winfo_width() - w) // 2)
+            py = par.winfo_rooty() + 40
+            px = max(0, min(px, sw - w))
+            py = max(0, min(py, sh - h - 60))
+            win.geometry(f"{w}x{h}+{px}+{py}")
+        except Exception:
+            pass
         win.grab_set()
 
         ttk.Label(win, text=f"{col}：共 {len(all_values)} 个不同值",
@@ -642,10 +656,6 @@ class MainApplication:
 
         btnrow = ttk.Frame(win)
         btnrow.pack(fill=tk.X, padx=10, pady=4)
-
-        # 底部按钮先固定在底部，保证“确定/取消”始终可见
-        foot = ttk.Frame(win)
-        foot.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 8))
 
         body = ttk.Frame(win)
         body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
@@ -666,6 +676,10 @@ class MainApplication:
 
         checked = set(selected)
         row_value = {}
+        sel_var = tk.StringVar(value=f"已选 {len(checked)}/{len(all_values)}")
+
+        def update_sel():
+            sel_var.set(f"已选 {len(checked)}/{len(all_values)}")
 
         def render(*_):
             for it in vtree.get_children():
@@ -679,6 +693,7 @@ class MainApplication:
                 mark = "☑" if v in checked else "☐"
                 it = vtree.insert("", tk.END, values=(mark, label, counter[v]))
                 row_value[it] = v
+            update_sel()
 
         def on_click(event):
             if vtree.identify_column(event.x) != "#1":
@@ -693,6 +708,7 @@ class MainApplication:
             else:
                 checked.add(v)
                 vtree.set(it, "chk", "☑")
+            update_sel()
 
         vtree.bind("<Button-1>", on_click)
 
@@ -714,6 +730,7 @@ class MainApplication:
         ttk.Button(btnrow, text="全选", command=lambda: set_all(True)).pack(side=tk.LEFT)
         ttk.Button(btnrow, text="反选", command=invert).pack(side=tk.LEFT, padx=3)
         ttk.Button(btnrow, text="清空", command=lambda: set_all(False)).pack(side=tk.LEFT)
+        ttk.Label(btnrow, textvariable=sel_var, foreground="gray").pack(side=tk.LEFT, padx=(8, 0))
 
         def on_ok():
             chosen = set(checked)
@@ -727,8 +744,9 @@ class MainApplication:
         def on_cancel():
             win.destroy()
 
-        ttk.Button(foot, text="确定", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(foot, text="取消", command=on_cancel).pack(side=tk.RIGHT)
+        # 确定/取消放在顶部按钮行，任何屏幕高度都能看到
+        ttk.Button(btnrow, text="确定", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btnrow, text="取消", command=on_cancel).pack(side=tk.RIGHT)
 
         # 关键字过滤（防抖）
         timer = [None]
