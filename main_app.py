@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.13.3 - 列头筛选面板全选/反选/清空只作用于过滤后的可见值
+v7.13.4 - 列头筛选面板“全选”只选中过滤后的可见值
 """
 
 import tkinter as tk
@@ -717,12 +717,23 @@ class MainApplication:
         vtree.bind("<Button-1>", on_click)
 
         def set_all(val):
-            """全选/清空：只作用于当前可见（关键字过滤后）的值"""
+            """全选/清空：有关键字时只作用于当前可见值
+            - 全选：有过滤关键字时，选中结果只保留当前可见值（其余取消）
+            - 清空：有过滤关键字时，只取消当前可见值
+            """
             vals = visible_values()
+            has_kw = bool(search_var.get().strip())
             if val:
-                checked.update(vals)
+                if has_kw:
+                    checked.clear()
+                    checked.update(vals)
+                else:
+                    checked.update(vals)
             else:
-                checked.difference_update(vals)
+                if has_kw:
+                    checked.difference_update(vals)
+                else:
+                    checked.clear()
             render()
 
         def invert():
