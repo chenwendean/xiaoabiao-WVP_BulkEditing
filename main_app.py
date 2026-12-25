@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 主界面 - 通道查询、编辑、批量修改、Excel导入导出
-v7.13.2 - 列头筛选面板：确定/取消移到顶部+屏幕内定位
+v7.13.3 - 列头筛选面板全选/反选/清空只作用于过滤后的可见值
 """
 
 import tkinter as tk
@@ -681,14 +681,18 @@ class MainApplication:
         def update_sel():
             sel_var.set(f"已选 {len(checked)}/{len(all_values)}")
 
+        def visible_values():
+            """按搜索框关键字过滤后当前可见的值；无关键字=全部值"""
+            kws = [k.lower() for k in search_var.get().split() if k]
+            if not kws:
+                return list(all_values)
+            return [v for v in all_values if any(k in v.lower() for k in kws)]
+
         def render(*_):
             for it in vtree.get_children():
                 vtree.delete(it)
             row_value.clear()
-            kws = [k.lower() for k in search_var.get().split() if k]
-            for v in all_values:
-                if kws and not any(k in v.lower() for k in kws):
-                    continue
+            for v in visible_values():
                 label = v if v != "" else "(空白)"
                 mark = "☑" if v in checked else "☐"
                 it = vtree.insert("", tk.END, values=(mark, label, counter[v]))
@@ -713,14 +717,17 @@ class MainApplication:
         vtree.bind("<Button-1>", on_click)
 
         def set_all(val):
+            """全选/清空：只作用于当前可见（关键字过滤后）的值"""
+            vals = visible_values()
             if val:
-                checked.update(all_values)
+                checked.update(vals)
             else:
-                checked.clear()
+                checked.difference_update(vals)
             render()
 
         def invert():
-            for v in all_values:
+            """反选：只对当前可见（关键字过滤后）的值取反"""
+            for v in visible_values():
                 if v in checked:
                     checked.discard(v)
                 else:
